@@ -61,6 +61,8 @@ extern "C" {
 
 #include <boost/format.hpp>
 
+#include <cmath>
+#include <limits>
 #include <mutex>
 
 #include "../decklink_api.h"
@@ -438,11 +440,21 @@ class decklink_producer : public IDeckLinkInputCallback
 
     int64_t frame_count_ = 0;
 
-    double in_sync_  = 0.0;
-    double out_sync_ = 0.0;
+    double in_sync_  = std::numeric_limits<double>::quiet_NaN();
+    double out_sync_ = std::numeric_limits<double>::quiet_NaN();
+
+    // Input timestamp tracking, used to detect discontinuities in the incoming streams (e.g. dropped/repeated
+    // frames or audio packets when the input signal is lost and regained). Video pts are in AV_TIME_BASE units,
+    // audio pts are in samples.
+    int64_t last_video_pts_      = AV_NOPTS_VALUE;
+    int64_t last_video_duration_ = 0;
+    int64_t next_audio_pts_      = AV_NOPTS_VALUE;
+    int64_t sync_video_pts_      = AV_NOPTS_VALUE;
+    int64_t sync_audio_pts_      = AV_NOPTS_VALUE;
 
     bool freeze_on_lost_;
-    bool has_signal_;
+    bool has_signal_  = false;
+    bool signal_lost_ = false;
     bool hdr_;
 
     core::draw_frame last_frame_;
@@ -551,6 +563,30 @@ class decklink_producer : public IDeckLinkInputCallback
         }
     }
 
+    void reset_timestamp_tracking()
+    {
+        last_video_pts_      = AV_NOPTS_VALUE;
+        last_video_duration_ = 0;
+        next_audio_pts_      = AV_NOPTS_VALUE;
+        sync_video_pts_      = AV_NOPTS_VALUE;
+        sync_audio_pts_      = AV_NOPTS_VALUE;
+        in_sync_             = std::numeric_limits<double>::quiet_NaN();
+        out_sync_            = std::numeric_limits<double>::quiet_NaN();
+    }
+
+    // Recreate the filter graphs, dropping everything buffered in them. Audio and video then restart aligned to
+    // the timestamps of the next input they receive.
+    void resync_filters(const std::wstring& reason)
+    {
+        CASPAR_LOG(warning) << print() << L" Resyncing audio/video: " << reason;
+
+        video_filter_ = Filter(vfilter_, AVMEDIA_TYPE_VIDEO, format_desc_, mode_, hdr_);
+        audio_filter_ = Filter(afilter_, AVMEDIA_TYPE_AUDIO, format_desc_, mode_, hdr_);
+
+        in_sync_  = std::numeric_limits<double>::quiet_NaN();
+        out_sync_ = std::numeric_limits<double>::quiet_NaN();
+    }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, LPVOID*) override { return E_NOINTERFACE; }
     ULONG STDMETHODCALLTYPE   AddRef() override { return 1; }
     ULONG STDMETHODCALLTYPE   Release() override { return 1; }
@@ -603,6 +639,9 @@ class decklink_producer : public IDeckLinkInputCallback
                 CASPAR_THROW_EXCEPTION(caspar_exception() << msg_info(print() + L" Unable to start input stream.")
                                                           << boost::errinfo_api_function("StartStreams"));
             }
+
+            // The stream clock restarts, so previous timestamps are meaningless
+            reset_timestamp_tracking();
             return S_OK;
         } catch (...) {
             exception_ = std::current_exception();
@@ -649,27 +688,96 @@ class decklink_producer : public IDeckLinkInputCallback
             graph_->set_value("tick-time", tick_timer_.elapsed() * format_desc_.hz * 0.5);
             tick_timer_.restart();
 
-            BMDTimeValue      in_video_pts = 0LL;
-            BMDTimeValue      in_audio_pts = 0LL;
-            core::color_space color_space  = core::color_space::unknown;
+            BMDTimeValue      in_video_pts      = 0LL;
+            BMDTimeValue      in_video_duration = 0LL;
+            BMDTimeValue      in_audio_pts      = 0LL;
+            bool              has_video_pts     = false;
+            bool              has_audio_pts     = false;
+            core::color_space color_space       = core::color_space::unknown;
+            std::wstring      resync_reason;
 
             if (video) {
                 const auto flags = video->GetFlags();
                 has_signal_      = !(flags & bmdFrameHasNoInputSource);
+
+                if (!has_signal_) {
+                    signal_lost_ = true;
+                } else if (signal_lost_) {
+                    // Whatever is buffered in the filters from before/while the signal was missing is stale and
+                    // the incoming timestamps are very likely discontinuous, so start over cleanly.
+                    signal_lost_  = false;
+                    resync_reason = L"input signal regained";
+                }
+
                 if (freeze_on_lost_ && !has_signal_) {
                     frame_count_ = 0;
+                    // Nothing is fed to the filters while frozen, so timestamps will jump when the signal returns.
+                    last_video_pts_ = AV_NOPTS_VALUE;
+                    next_audio_pts_ = AV_NOPTS_VALUE;
                     return S_OK;
                 }
 
+                if (SUCCEEDED(video->GetStreamTime(&in_video_pts, &in_video_duration, AV_TIME_BASE))) {
+                    has_video_pts = true;
+                }
+            }
+
+            void* audio_bytes = nullptr;
+            if (audio && SUCCEEDED(audio->GetBytes(&audio_bytes)) && audio_bytes) {
+                if (SUCCEEDED(audio->GetPacketTime(&in_audio_pts, format_desc_.audio_sample_rate))) {
+                    has_audio_pts = true;
+                }
+            } else {
+                audio_bytes = nullptr;
+            }
+
+            // Detect discontinuities in the input timestamps. The output is paced by counting frames/samples, while
+            // aresample (async) aligns the audio to its timestamps. A gap in the video timestamps (e.g. a dropped
+            // frame when the signal is lost/regained) is therefore turned into a permanent audio delay that can't be
+            // seen when comparing output pts. Recreating the filters realigns both streams.
+            if (has_signal_ && resync_reason.empty()) {
+                if (has_video_pts && last_video_pts_ != AV_NOPTS_VALUE && last_video_duration_ > 0) {
+                    const auto delta = in_video_pts - last_video_pts_;
+                    if (std::abs(delta - last_video_duration_) > last_video_duration_ / 2) {
+                        resync_reason = L"video timestamp discontinuity (" +
+                                        std::to_wstring((delta - last_video_duration_) * 1000 / AV_TIME_BASE) +
+                                        L"ms)";
+                    }
+                }
+
+                if (resync_reason.empty() && has_audio_pts && next_audio_pts_ != AV_NOPTS_VALUE) {
+                    const auto delta     = in_audio_pts - next_audio_pts_;
+                    const auto tolerance =
+                        static_cast<int64_t>(format_desc_.audio_sample_rate / (2.0 * input_format.hz));
+                    if (std::abs(delta) > tolerance) {
+                        resync_reason = L"audio timestamp discontinuity (" +
+                                        std::to_wstring(delta * 1000 / format_desc_.audio_sample_rate) + L"ms)";
+                    }
+                }
+            }
+
+            if (has_video_pts) {
+                last_video_pts_      = in_video_pts;
+                last_video_duration_ = in_video_duration;
+                sync_video_pts_      = in_video_pts;
+            }
+            if (has_audio_pts) {
+                next_audio_pts_ = in_audio_pts + audio->GetSampleFrameCount();
+                sync_audio_pts_ = in_audio_pts;
+            }
+
+            if (!resync_reason.empty()) {
+                resync_filters(resync_reason);
+            }
+
+            if (video) {
                 color_space = get_color_space(video);
                 auto src    = video_decoder_.decode(video, mode_);
 
-                BMDTimeValue duration;
-                if (SUCCEEDED(video->GetStreamTime(&in_video_pts, &duration, AV_TIME_BASE))) {
-                    src->pts = in_video_pts;
-                }
-
                 if (src) {
+                    if (has_video_pts) {
+                        src->pts = in_video_pts;
+                    }
                     if (video_filter_.video_source) {
                         FF(av_buffersrc_write_frame(video_filter_.video_source, src.get()));
                     }
@@ -679,32 +787,37 @@ class decklink_producer : public IDeckLinkInputCallback
                 }
             }
 
-            if (audio) {
+            if (audio_bytes) {
                 auto src    = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame* ptr) { av_frame_free(&ptr); });
                 src->format = AV_SAMPLE_FMT_S32;
                 av_channel_layout_default(&src->ch_layout, format_desc_.audio_channels);
                 src->sample_rate = format_desc_.audio_sample_rate;
 
-                void* audio_bytes = nullptr;
-                if (SUCCEEDED(audio->GetBytes(&audio_bytes)) && audio_bytes) {
-                    audio->AddRef();
-                    src = std::shared_ptr<AVFrame>(src.get(), [src, audio](AVFrame* ptr) { audio->Release(); });
-                    src->nb_samples  = audio->GetSampleFrameCount();
-                    src->data[0]     = reinterpret_cast<uint8_t*>(audio_bytes);
-                    src->linesize[0] = src->nb_samples * format_desc_.audio_channels *
-                                       av_get_bytes_per_sample(static_cast<AVSampleFormat>(src->format));
+                audio->AddRef();
+                src = std::shared_ptr<AVFrame>(src.get(), [src, audio](AVFrame* ptr) { audio->Release(); });
+                src->nb_samples  = audio->GetSampleFrameCount();
+                src->data[0]     = reinterpret_cast<uint8_t*>(audio_bytes);
+                src->linesize[0] = src->nb_samples * format_desc_.audio_channels *
+                                   av_get_bytes_per_sample(static_cast<AVSampleFormat>(src->format));
 
-                    if (SUCCEEDED(audio->GetPacketTime(&in_audio_pts, format_desc_.audio_sample_rate))) {
-                        src->pts = in_audio_pts;
-                    }
-
-                    if (video_filter_.audio_source) {
-                        FF(av_buffersrc_write_frame(video_filter_.audio_source, src.get()));
-                    }
-                    if (audio_filter_.audio_source) {
-                        FF(av_buffersrc_write_frame(audio_filter_.audio_source, src.get()));
-                    }
+                if (has_audio_pts) {
+                    src->pts = in_audio_pts;
                 }
+
+                if (video_filter_.audio_source) {
+                    FF(av_buffersrc_write_frame(video_filter_.audio_source, src.get()));
+                }
+                if (audio_filter_.audio_source) {
+                    FF(av_buffersrc_write_frame(audio_filter_.audio_source, src.get()));
+                }
+            }
+
+            // Input A/V offset, from the most recent video and audio timestamps actually received. A callback may
+            // be missing either one, so don't compute it from zeroed values.
+            double in_sync = in_sync_;
+            if (sync_video_pts_ != AV_NOPTS_VALUE && sync_audio_pts_ != AV_NOPTS_VALUE) {
+                in_sync = static_cast<double>(sync_video_pts_) / AV_TIME_BASE -
+                          static_cast<double>(sync_audio_pts_) / format_desc_.audio_sample_rate;
             }
 
             av_buffersink_set_frame_size(audio_filter_.sink, audio_cadence_[0]);
@@ -738,8 +851,6 @@ class decklink_producer : public IDeckLinkInputCallback
 
                 // CASPAR_LOG(trace) << "decklink a/v pts:" << av_video->pts << " " << av_audio->pts;
 
-                auto in_sync = static_cast<double>(in_video_pts) / AV_TIME_BASE -
-                               static_cast<double>(in_audio_pts) / format_desc_.audio_sample_rate;
                 auto out_sync = static_cast<double>(av_video->pts * video_tb.num) / video_tb.den -
                                 static_cast<double>(av_audio->pts * audio_tb.num) / audio_tb.den;
 
@@ -753,26 +864,20 @@ class decklink_producer : public IDeckLinkInputCallback
                 }
                 out_sync_ = out_sync;
 
-                // If filter output sync has drifted too far from input sync, recreate the filters to resync.
-                // This usually happens after signal loss/regain from receiving incomplete frames.
+                // Safety net: if filter output sync has drifted too far from input sync, recreate the filters.
                 const double frame_duration_threshold = 1.5 / input_format.hz;
                 const double sync_drift               = std::abs(out_sync - in_sync);
-                if (sync_drift > frame_duration_threshold) {
-                    CASPAR_LOG(warning) << print() << " Excessive A/V sync drift detected ("
-                                        << static_cast<int>(sync_drift * 1000) << "ms), recreating filters to resync";
-
-                    // Recreate filters to clear all buffered data
-                    video_filter_ = Filter(vfilter_, AVMEDIA_TYPE_VIDEO, format_desc_, mode_, hdr_);
-                    audio_filter_ = Filter(afilter_, AVMEDIA_TYPE_AUDIO, format_desc_, mode_, hdr_);
-
-                    in_sync_  = 0.0;
-                    out_sync_ = 0.0;
+                if (!std::isnan(in_sync) && sync_drift > frame_duration_threshold) {
+                    resync_filters(L"excessive A/V sync drift (" +
+                                   std::to_wstring(static_cast<int>(sync_drift * 1000)) + L"ms)");
 
                     // Skip this iteration and start fresh
                     return S_OK;
                 }
 
-                graph_->set_value("in-sync", in_sync * 2.0 + 0.5);
+                if (!std::isnan(in_sync)) {
+                    graph_->set_value("in-sync", in_sync * 2.0 + 0.5);
+                }
                 graph_->set_value("out-sync", out_sync * 2.0 + 0.5);
 
                 auto frame = core::draw_frame(make_frame(this, *frame_factory_, av_video, av_audio, color_space));
