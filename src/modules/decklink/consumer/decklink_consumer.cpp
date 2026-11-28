@@ -46,9 +46,11 @@
 
 #include <boost/circular_buffer.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <common/prec_timer.h>
 #include <condition_variable>
+#include <cstdlib>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -262,6 +264,7 @@ class decklink_frame
     std::shared_ptr<void>                        data_;
     std::atomic<int>                             ref_count_{0};
     int                                          nb_samples_;
+    int64_t                                      audio_position_;
     const bool                                   hdr_;
     core::color_space                            color_space_;
     hdr_meta_configuration                       hdr_metadata_;
@@ -279,10 +282,12 @@ class decklink_frame
                    int                           row_bytes,
                    bool                          vanc,
                    core::color_space             color_space,
-                   const hdr_meta_configuration& hdr_metadata)
+                   const hdr_meta_configuration& hdr_metadata,
+                   int64_t                       audio_position = 0)
         : format_desc_(std::move(format_desc))
         , data_(std::move(data))
         , nb_samples_(nb_samples)
+        , audio_position_(audio_position)
         , hdr_(hdr)
         , pix_fmt_(pix_fmt)
         , row_bytes_(row_bytes)
@@ -359,6 +364,9 @@ class decklink_frame
     HRESULT STDMETHODCALLTYPE GetAncillaryData(IDeckLinkVideoFrameAncillary** ancillary) override { return S_FALSE; }
 
     [[nodiscard]] int nb_samples() const { return nb_samples_; }
+
+    // Position in the audio stream (in samples, counting from the start of playback) at the end of this frame
+    [[nodiscard]] int64_t audio_position() const { return audio_position_; }
 
     // IDeckLinkVideoFrameMetadataExtensions
     HRESULT STDMETHODCALLTYPE GetInt(BMDDeckLinkFrameMetadataID metadataID, int64_t* value) override
@@ -663,6 +671,26 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     long long video_scheduled_ = 0;
     long long audio_scheduled_ = 0;
 
+    // Audio/video alignment tracking.
+    //
+    // When the reference (genlock) signal is lost or regained the device re-times its output, and the audio that is
+    // played no longer necessarily belongs to the video frame that is shown at the same time. Our stream time
+    // bookkeeping stays consistent, so nothing in it reveals this, and every such event left the audio a bit further
+    // off.
+    //
+    // To detect it, positions are counted in samples of the audio stream: every scheduled video frame carries the
+    // audio position it ends at, and the audio handed to the device is counted as it is accepted. When a frame
+    // completes, the audio that has left the device buffer is compared with the audio belonging to that frame. Their
+    // difference is constant (driver/hardware latency) while in sync, so it is compared against the value measured
+    // right after playback started, and audio is padded with silence or trimmed when it deviates.
+    int64_t                video_audio_position_     = 0; // audio position at the end of the last scheduled frame
+    int64_t                audio_written_            = 0; // samples accepted by the device, including silence
+    int64_t                audio_correction_         = 0; // net silence inserted (+) / audio skipped (-) so far
+    int64_t                pending_audio_correction_ = 0; // still to be applied to the next scheduled audio
+    std::optional<int64_t> av_offset_baseline_;
+    std::vector<int64_t>   av_offset_window_;
+    int                    av_offset_holdoff_ = 0;
+
     boost::circular_buffer<std::vector<int32_t>> audio_container_{static_cast<unsigned long>(buffer_size_ + 1)};
 
     spl::shared_ptr<diagnostics::graph> graph_;
@@ -694,6 +722,15 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         graph_->set_color("flushed-frame", diagnostics::color(0.4f, 0.3f, 0.8f));
         graph_->set_color("buffered-audio", diagnostics::color(0.9f, 0.9f, 0.5f));
         graph_->set_color("buffered-video", diagnostics::color(0.2f, 0.9f, 0.9f));
+        if (config.embedded_audio) {
+            graph_->set_color("av-offset", diagnostics::color(1.0f, 0.5f, 0.0f));
+            graph_->set_color("av-resync", diagnostics::color(1.0f, 0.5f, 0.0f));
+            graph_->set_color("dropped-audio", diagnostics::color(0.8f, 0.2f, 0.2f));
+            graph_->set_value("av-offset", 0.5);
+
+            // Let playback settle before measuring the baseline
+            av_offset_holdoff_ = av_offset_settle_frames();
+        }
 
         if (config.duplex != configuration::duplex_t::default_duplex) {
             set_duplex(iface_cast<IDeckLinkAttributes_v10_11>(decklink_),
@@ -772,8 +809,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             auto nb_samples = decklink_format_desc_.audio_cadence[n % decklink_format_desc_.audio_cadence.size()] *
                               decklink_format_desc_.field_count;
             if (config.embedded_audio) {
-                schedule_next_audio(std::vector<int32_t>(nb_samples * decklink_format_desc_.audio_channels),
-                                    nb_samples);
+                schedule_next_audio(std::vector<int32_t>(nb_samples * decklink_format_desc_.audio_channels));
             }
 
             std::shared_ptr<void> image_data = format_strategy_->allocate_frame_data(decklink_format_desc_);
@@ -927,7 +963,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             graph_->set_value("tick-time", tick_time);
             tick_timer_.restart();
 
-            reference_signal_detector_.detect_change([this]() { return print(); });
+            const bool reference_changed = reference_signal_detector_.detect_change([this]() { return print(); });
 
             auto dframe = reinterpret_cast<decklink_frame*>(completed_frame);
             // ++scheduled_frames_completed_;
@@ -961,11 +997,12 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 graph_->set_value("buffered-video", static_cast<double>(buffered) / config_.buffer_depth());
 
                 if (config_.embedded_audio) {
-                    output_->GetBufferedAudioSampleFrameCount(&buffered);
-                    graph_->set_value("buffered-audio",
-                                      static_cast<double>(buffered) /
-                                          (decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count *
-                                           config_.buffer_depth()));
+                    if (SUCCEEDED(output_->GetBufferedAudioSampleFrameCount(&buffered))) {
+                        graph_->set_value("buffered-audio",
+                                          static_cast<double>(buffered) /
+                                              (samples_per_frame() * config_.buffer_depth()));
+                        track_av_offset(dframe, result, buffered, reference_changed);
+                    }
                 }
             }
 
@@ -993,6 +1030,9 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             }
             // TODO: is this reliable?
             const int nb_samples = static_cast<int>(audio_data.size()) / decklink_format_desc_.audio_channels;
+            if (config_.embedded_audio) {
+                apply_audio_correction(audio_data);
+            }
 
             // Schedule video
             tbb::parallel_for(-1, static_cast<int>(secondary_port_contexts_.size()), [&](int i) {
@@ -1009,7 +1049,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                     schedule_next_video(image_data, nb_samples, video_display_time);
 
                     if (config_.embedded_audio) {
-                        schedule_next_audio(std::move(audio_data), nb_samples);
+                        schedule_next_audio(std::move(audio_data));
                     }
                 } else {
                     // Send frame to secondary ports
@@ -1049,25 +1089,131 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         return frame;
     }
 
-    void schedule_next_audio(std::vector<std::int32_t> audio, int nb_samples)
+    void schedule_next_audio(std::vector<std::int32_t> audio)
     {
         // TODO (refactor) does ScheduleAudioSamples copy data?
 
+        const auto nb_samples = static_cast<uint32_t>(audio.size() / decklink_format_desc_.audio_channels);
+
         audio_container_.push_back(std::move(audio));
 
+        uint32_t written = 0;
         if (FAILED(output_->ScheduleAudioSamples(audio_container_.back().data(),
                                                  nb_samples,
                                                  audio_scheduled_,
                                                  decklink_format_desc_.audio_sample_rate,
-                                                 nullptr))) {
+                                                 &written))) {
             CASPAR_LOG(error) << print() << L" Failed to schedule audio.";
+            written = 0;
         }
 
+        if (written < nb_samples) {
+            // The device did not take everything, the rest of these samples are lost
+            graph_->set_tag(diagnostics::tag_severity::WARNING, "dropped-audio");
+            audio_correction_ -= nb_samples - written;
+        }
+
+        audio_written_ += written;
         audio_scheduled_ += nb_samples; // TODO - what if there are too many/few samples in this frame?
+    }
+
+    [[nodiscard]] int samples_per_frame() const
+    {
+        return decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count;
+    }
+
+    // Number of frames for a change to propagate through the device buffers, so that measurements reflect it
+    [[nodiscard]] int av_offset_settle_frames() const { return buffer_size_ * 2 + 2; }
+
+    // Compares the audio that has been played with the audio belonging to the frame that just completed, and
+    // schedules a correction of the audio when they drifted apart. See the comment at video_audio_position_.
+    void track_av_offset(const decklink_frame*          dframe,
+                         BMDOutputFrameCompletionResult result,
+                         uint32_t                       buffered_audio,
+                         bool                           reference_changed)
+    {
+        if (result != bmdOutputFrameCompleted || reference_changed) {
+            // Measurements around a disturbance are transient, start over once things settled
+            av_offset_window_.clear();
+            av_offset_holdoff_ = std::max(av_offset_holdoff_, av_offset_settle_frames());
+            return;
+        }
+
+        if (av_offset_holdoff_ > 0) {
+            --av_offset_holdoff_;
+            return;
+        }
+
+        // Positive when the played audio is ahead of the video
+        const int64_t played_audio = audio_written_ - static_cast<int64_t>(buffered_audio) - audio_correction_;
+        av_offset_window_.push_back(played_audio - dframe->audio_position());
+
+        // Filter out jitter from the driver moving audio to the hardware in chunks, by using the median over ~1 second
+        const auto window_size =
+            static_cast<size_t>(std::max(10, decklink_format_desc_.time_scale / decklink_format_desc_.duration));
+        if (av_offset_window_.size() < window_size) {
+            return;
+        }
+
+        const auto middle = av_offset_window_.begin() + av_offset_window_.size() / 2;
+        std::nth_element(av_offset_window_.begin(), middle, av_offset_window_.end());
+        const int64_t offset = *middle;
+        av_offset_window_.clear();
+
+        const auto sample_rate = static_cast<double>(decklink_format_desc_.audio_sample_rate);
+
+        if (!av_offset_baseline_) {
+            av_offset_baseline_ = offset;
+            CASPAR_LOG(info) << print() << L" Audio/video offset baseline: " << offset << L" samples ("
+                             << offset * 1000.0 / sample_rate << L" ms).";
+            return;
+        }
+
+        const int64_t deviation = offset - *av_offset_baseline_;
+        const int     frame     = samples_per_frame();
+        graph_->set_value("av-offset",
+                          std::clamp(0.5 + static_cast<double>(deviation) / (4.0 * frame), 0.0, 1.0));
+
+        // Ignore deviations below half a frame, corrections are audible and the measurement is not sample accurate
+        if (std::abs(deviation) <= frame / 2) {
+            return;
+        }
+
+        // Fix large deviations in steps, in case the measurement is off for a reason not foreseen here
+        const int64_t max_correction = decklink_format_desc_.audio_sample_rate;
+        const int64_t correction     = std::clamp(deviation, -max_correction, max_correction);
+
+        CASPAR_LOG(warning) << print() << L" Audio is " << (deviation > 0 ? L"ahead of" : L"behind") << L" video by "
+                            << std::abs(deviation) * 1000.0 / sample_rate << L" ms, "
+                            << (correction > 0 ? L"inserting " : L"skipping ")
+                            << std::abs(correction) * 1000.0 / sample_rate << L" ms of audio to resync.";
+        graph_->set_tag(diagnostics::tag_severity::WARNING, "av-resync");
+
+        pending_audio_correction_ += correction;
+        av_offset_holdoff_ = av_offset_settle_frames();
+    }
+
+    // Pads the audio with silence (pending correction > 0) or skips audio (pending correction < 0)
+    void apply_audio_correction(std::vector<std::int32_t>& audio)
+    {
+        const auto channels = static_cast<size_t>(decklink_format_desc_.audio_channels);
+
+        if (pending_audio_correction_ > 0) {
+            audio.insert(audio.begin(), static_cast<size_t>(pending_audio_correction_) * channels, 0);
+            audio_correction_ += pending_audio_correction_;
+            pending_audio_correction_ = 0;
+        } else if (pending_audio_correction_ < 0) {
+            const auto skip = std::min(static_cast<size_t>(-pending_audio_correction_), audio.size() / channels);
+            audio.erase(audio.begin(), audio.begin() + static_cast<std::ptrdiff_t>(skip * channels));
+            audio_correction_ -= static_cast<int64_t>(skip);
+            pending_audio_correction_ += static_cast<int64_t>(skip);
+        }
     }
 
     void schedule_next_video(std::shared_ptr<void> image_data, int nb_samples, BMDTimeValue display_time)
     {
+        video_audio_position_ += nb_samples;
+
         auto fmt        = format_strategy_->get_pixel_format();
         auto row_bytes  = format_strategy_->get_row_bytes(decklink_format_desc_.width);
         auto fill_frame = wrap_raw<com_ptr, IDeckLinkVideoFrame>(new decklink_frame(std::move(image_data),
@@ -1078,7 +1224,8 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                                                                                     row_bytes,
                                                                                     config_.vanc.enable,
                                                                                     config_.color_space,
-                                                                                    config_.hdr_meta));
+                                                                                    config_.hdr_meta,
+                                                                                    video_audio_position_));
 
         if (vanc_ && vanc_->has_data()) {
             auto ancillary_packets = iface_cast<IDeckLinkVideoFrameAncillaryPackets>(fill_frame);

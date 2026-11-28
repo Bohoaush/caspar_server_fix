@@ -264,14 +264,16 @@ class reference_signal_detector
     {
     }
 
+    // Returns true when the reference status changed since the previous call
     template <typename Print>
-    void detect_change(const Print& print)
+    bool detect_change(const Print& print)
     {
         BMDReferenceStatus reference_status;
 
         if (output_->GetReferenceStatus(&reference_status) != S_OK) {
             CASPAR_LOG(error) << print() << L" Reference signal: failed while querying status";
         } else if (reference_status != last_reference_status_) {
+            const bool first_check = last_reference_status_ == static_cast<BMDReferenceStatus>(-1);
             last_reference_status_ = reference_status;
 
             if (reference_status == 0)
@@ -282,7 +284,11 @@ class reference_signal_detector
                 CASPAR_LOG(info) << print() << L" Reference signal: locked.";
             else
                 CASPAR_LOG(info) << print() << L" Reference signal: Unhandled enum bitfield: " << reference_status;
+
+            return !first_check;
         }
+
+        return false;
     }
 };
 
