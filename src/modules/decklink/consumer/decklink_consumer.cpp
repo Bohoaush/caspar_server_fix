@@ -47,6 +47,7 @@
 #include <boost/circular_buffer.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <common/prec_timer.h>
 #include <condition_variable>
 #include <future>
@@ -663,6 +664,10 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     long long video_scheduled_ = 0;
     long long audio_scheduled_ = 0;
 
+    int                                                  late_frames_    = 0;
+    int                                                  dropped_frames_ = 0;
+    std::optional<std::chrono::steady_clock::time_point> last_frame_report_;
+
     boost::circular_buffer<std::vector<int32_t>> audio_container_{static_cast<unsigned long>(buffer_size_ + 1)};
 
     spl::shared_ptr<diagnostics::graph> graph_;
@@ -945,12 +950,24 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
              * TODO - track how the secondaries are doing by comparing IDeckLinkOutput::GetScheduledStreamTime
              */
 
+            // Samples of silence to put in front of the audio scheduled in this callback
+            int silence_samples = 0;
+
             if (result == bmdOutputFrameDisplayedLate) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "late-frame");
+                ++late_frames_;
+
+                // Skip a frame of stream time to rebuild the buffer, which repeats a frame on the output. The audio
+                // must be delayed by the same amount. Skipping its timestamps as well only does that if the device
+                // leaves a gap for them, which judging by the behaviour it does not: it plays the buffered audio as
+                // a continuous stream, and the audio ended up a frame ahead of the video after every late frame
+                // (e.g. on each reference signal (re)lock, see #1388). Fill the frame with actual silence instead,
+                // which delays the audio by a frame whichever way the device uses the timestamps.
                 video_scheduled_ += decklink_format_desc_.duration;
-                audio_scheduled_ += dframe->nb_samples();
+                silence_samples = dframe->nb_samples();
             } else if (result == bmdOutputFrameDropped) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "dropped-frame");
+                ++dropped_frames_;
             } else if (result == bmdOutputFrameFlushed) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "flushed-frame");
             }
@@ -994,6 +1011,14 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             // TODO: is this reliable?
             const int nb_samples = static_cast<int>(audio_data.size()) / decklink_format_desc_.audio_channels;
 
+            if (config_.embedded_audio && silence_samples > 0) {
+                audio_data.insert(audio_data.begin(),
+                                  static_cast<size_t>(silence_samples) * decklink_format_desc_.audio_channels,
+                                  0);
+            }
+
+            report_late_and_dropped_frames();
+
             // Schedule video
             tbb::parallel_for(-1, static_cast<int>(secondary_port_contexts_.size()), [&](int i) {
                 if (i == -1) {
@@ -1009,7 +1034,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                     schedule_next_video(image_data, nb_samples, video_display_time);
 
                     if (config_.embedded_audio) {
-                        schedule_next_audio(std::move(audio_data), nb_samples);
+                        schedule_next_audio(std::move(audio_data), nb_samples + silence_samples);
                     }
                 } else {
                     // Send frame to secondary ports
@@ -1032,6 +1057,26 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         }
 
         return S_OK;
+    }
+
+    // Late/dropped frames are otherwise only visible in the diagnostics graph. Log them, at most once a second.
+    void report_late_and_dropped_frames()
+    {
+        if (late_frames_ == 0 && dropped_frames_ == 0) {
+            return;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (last_frame_report_ && now - *last_frame_report_ < std::chrono::seconds(1)) {
+            return;
+        }
+        last_frame_report_ = now;
+
+        CASPAR_LOG(warning) << print() << L" Output frames displayed late: " << late_frames_
+                            << L", dropped: " << dropped_frames_ << L" (each late frame delays video"
+                            << (config_.embedded_audio ? L" and audio" : L"") << L" by a frame).";
+        late_frames_    = 0;
+        dropped_frames_ = 0;
     }
 
     core::const_frame pop()
