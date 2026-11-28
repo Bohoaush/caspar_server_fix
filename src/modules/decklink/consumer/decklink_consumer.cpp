@@ -691,6 +691,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     std::vector<int64_t>   av_offset_window_;
     int                    av_offset_holdoff_            = 0;
     bool                   av_offset_unavailable_logged_ = false;
+    bool                   av_offset_calibration_warned_ = false;
 
     // Measurements needed for a baseline when calibration is cut short by a reference change
     static constexpr size_t min_av_offset_calibration = 5;
@@ -1186,14 +1187,25 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 // measured afterwards would make any shift it caused look like being in sync. A short window is only
                 // trusted when its measurements agree, as a wrong baseline causes resyncs of audio that is in sync.
                 // (Late/dropped frames are common at startup, so for those calibration simply starts over.)
-                if (av_offset_window_.size() >= min_av_offset_calibration && av_offset_window_consistent()) {
+                const bool use_window =
+                    av_offset_window_.size() >= min_av_offset_calibration && av_offset_window_consistent();
+
+                if (!av_offset_calibration_warned_) {
+                    av_offset_calibration_warned_ = true;
+                    if (use_window) {
+                        CASPAR_LOG(warning) << print() << L" Audio/video offset: reference changed during calibration, "
+                                            << L"using the " << av_offset_window_.size()
+                                            << L" measurements from before it as baseline.";
+                    } else {
+                        CASPAR_LOG(warning) << print()
+                                            << L" Audio/video offset: reference changed during calibration, measuring "
+                                               L"the baseline afterwards. Audio may stay off by any shift this caused.";
+                    }
+                }
+
+                if (use_window) {
                     const auto nb_measurements = av_offset_window_.size();
                     set_av_offset_baseline(take_av_offset_median(), nb_measurements);
-                } else {
-                    CASPAR_LOG(warning) << print()
-                                        << L" Audio/video offset: reference changed before the baseline could be "
-                                           L"measured, measuring it afterwards. Audio may stay off by any shift this "
-                                           L"caused.";
                 }
             }
 
