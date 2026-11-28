@@ -692,7 +692,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     int                    av_offset_holdoff_            = 0;
     bool                   av_offset_unavailable_logged_ = false;
 
-    // Measurements needed for a baseline when calibration is cut short by a disturbance
+    // Measurements needed for a baseline when calibration is cut short by a reference change
     static constexpr size_t min_av_offset_calibration = 5;
 
     boost::circular_buffer<std::vector<int32_t>> audio_container_{static_cast<unsigned long>(buffer_size_ + 1)};
@@ -732,9 +732,8 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             graph_->set_color("dropped-audio", diagnostics::color(0.8f, 0.2f, 0.2f));
             graph_->set_value("av-offset", 0.5);
 
-            // Skip the preroll frames, then start measuring the baseline right away. The earlier it is measured, the
-            // less likely an early reference loss/regain (which may already shift the audio) happens before.
-            av_offset_holdoff_ = buffer_size_;
+            // Let playback settle before measuring the baseline
+            av_offset_holdoff_ = av_offset_settle_frames();
         }
 
         if (config.duplex != configuration::duplex_t::default_duplex) {
@@ -1162,6 +1161,13 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         return median;
     }
 
+    // Whether the measurements in the window agree within a quarter of a frame
+    [[nodiscard]] bool av_offset_window_consistent() const
+    {
+        const auto [lowest, highest] = std::minmax_element(av_offset_window_.begin(), av_offset_window_.end());
+        return *highest - *lowest <= samples_per_frame() / 4;
+    }
+
     void set_av_offset_baseline(int64_t baseline, size_t nb_measurements)
     {
         av_offset_baseline_ = baseline;
@@ -1175,13 +1181,15 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     void track_av_offset(decklink_frame* dframe, BMDOutputFrameCompletionResult result, bool reference_changed)
     {
         if (result != bmdOutputFrameCompleted || reference_changed) {
-            if (!av_offset_baseline_) {
-                // The disturbance may shift the alignment, so the baseline must come from before it. A baseline
-                // measured afterwards would make any shift it caused look like being in sync.
-                if (av_offset_window_.size() >= min_av_offset_calibration) {
+            if (!av_offset_baseline_ && reference_changed) {
+                // A reference change may shift the alignment, so the baseline should come from before it. One
+                // measured afterwards would make any shift it caused look like being in sync. A short window is only
+                // trusted when its measurements agree, as a wrong baseline causes resyncs of audio that is in sync.
+                // (Late/dropped frames are common at startup, so for those calibration simply starts over.)
+                if (av_offset_window_.size() >= min_av_offset_calibration && av_offset_window_consistent()) {
                     const auto nb_measurements = av_offset_window_.size();
                     set_av_offset_baseline(take_av_offset_median(), nb_measurements);
-                } else if (reference_changed) {
+                } else {
                     CASPAR_LOG(warning) << print()
                                         << L" Audio/video offset: reference changed before the baseline could be "
                                            L"measured, measuring it afterwards. Audio may stay off by any shift this "
