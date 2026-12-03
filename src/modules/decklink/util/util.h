@@ -253,6 +253,15 @@ static std::wstring get_model_name(const T& device)
     return L"Unknown";
 }
 
+struct reference_signal_sample
+{
+    bool               ok       = false;
+    bool               changed  = false; // differs from the previous successful sample; false on the first one
+    bool               initial  = false;
+    BMDReferenceStatus status   = bmdReferenceUnlocked;
+    BMDReferenceStatus previous = static_cast<BMDReferenceStatus>(-1);
+};
+
 class reference_signal_detector
 {
     com_iface_ptr<IDeckLinkOutput> output_;
@@ -264,14 +273,26 @@ class reference_signal_detector
     {
     }
 
+    // Samples GetReferenceStatus once. Status is only observed at this call, so a locked/unlocked/locked pair can be a
+    // single frame long.
     template <typename Print>
-    void detect_change(const Print& print)
+    reference_signal_sample poll(const Print& print)
     {
-        BMDReferenceStatus reference_status;
+        reference_signal_sample sample;
+        BMDReferenceStatus      reference_status;
 
         if (output_->GetReferenceStatus(&reference_status) != S_OK) {
             CASPAR_LOG(error) << print() << L" Reference signal: failed while querying status";
-        } else if (reference_status != last_reference_status_) {
+            return sample;
+        }
+
+        sample.ok       = true;
+        sample.status   = reference_status;
+        sample.previous = last_reference_status_;
+        sample.initial  = last_reference_status_ == static_cast<BMDReferenceStatus>(-1);
+        sample.changed  = !sample.initial && reference_status != last_reference_status_;
+
+        if (reference_status != last_reference_status_) {
             last_reference_status_ = reference_status;
 
             if (reference_status == 0)
@@ -283,6 +304,8 @@ class reference_signal_detector
             else
                 CASPAR_LOG(info) << print() << L" Reference signal: Unhandled enum bitfield: " << reference_status;
         }
+
+        return sample;
     }
 };
 

@@ -107,6 +107,11 @@ struct configuration
     };
 
     bool                 embedded_audio              = false;
+    // When set, late output frames delay audio with silence instead of a timestamp gap, and a sustained broken audio
+    // timeline (samples scheduled in the past, an empty audio FIFO, or timestamps that have run away from the play
+    // head) flushes and re-prerolls embedded audio. Default off, so a build can be started with and without the
+    // repair. The audio-trace log is written either way.
+    bool                 reference_audio_repair      = false;
     keyer_t              keyer                       = keyer_t::default_keyer;
     duplex_t             duplex                      = duplex_t::default_duplex;
     latency_t            latency                     = latency_t::default_latency;

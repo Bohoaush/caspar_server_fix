@@ -177,6 +177,10 @@ configuration parse_xml_config(const boost::property_tree::wptree&  ptree,
     config.embedded_audio    = ptree.get(L"embedded-audio", config.embedded_audio);
     config.base_buffer_depth = ptree.get(L"buffer-depth", config.base_buffer_depth);
 
+    auto repair = boost::to_lower_copy(ptree.get(L"reference-audio-repair", L"false"));
+    config.reference_audio_repair =
+        repair == L"true" || repair == L"1" || repair == L"yes" || repair == L"enable" || repair == L"enabled";
+
     if (ptree.get_child_optional(L"ports")) {
         for (auto& xml_port : ptree | witerate_children(L"ports") | welement_context_iteration) {
             ptree_verify_element_name(xml_port, L"port");
@@ -237,8 +241,9 @@ configuration parse_amcp_config(const std::vector<std::wstring>&     params,
         config.latency = configuration::latency_t::low_latency;
     }
 
-    config.embedded_audio   = contains_param(L"EMBEDDED_AUDIO", params);
-    config.primary.key_only = contains_param(L"KEY_ONLY", params);
+    config.embedded_audio         = contains_param(L"EMBEDDED_AUDIO", params);
+    config.reference_audio_repair = contains_param(L"REFERENCE_AUDIO_REPAIR", params);
+    config.primary.key_only       = contains_param(L"KEY_ONLY", params);
 
     config.color_space = channel_info.default_color_space;
 

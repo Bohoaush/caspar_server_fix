@@ -47,13 +47,18 @@
 #include <boost/circular_buffer.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <common/prec_timer.h>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -634,6 +639,158 @@ struct decklink_secondary_port final : public IDeckLinkVideoOutputCallback
     }
 };
 
+enum class audio_timeline_health
+{
+    warmup,
+    unknown,
+    ok,
+    lead_low,
+    buffer_low,
+    lead_high
+};
+
+struct audio_timeline_assessment
+{
+    audio_timeline_health health    = audio_timeline_health::unknown;
+    bool                  have_lead = false;
+    int64_t               lead      = 0;
+};
+
+// lead is audio_scheduled - stream time, in samples. While playback is healthy it stays near the preroll depth.
+// lead_low: the next samples are due now or already in the past, so the driver drops them and the output stays silent.
+// buffer_low: the device FIFO is empty while our timestamps still claim there is a cushion (samples were discarded).
+// lead_high: timestamps have walked away from the play head, usually after several late-frame timestamp skips.
+audio_timeline_assessment assess_audio_timeline(bool     have_stream,
+                                                int64_t  stream_time,
+                                                int64_t  audio_scheduled,
+                                                bool     have_buffered,
+                                                uint32_t buffered_audio,
+                                                int      frame_samples,
+                                                int      buffer_depth_frames,
+                                                int      frames_completed,
+                                                int64_t  lead_high_limit)
+{
+    audio_timeline_assessment result;
+    if (have_stream) {
+        result.have_lead = true;
+        result.lead      = audio_scheduled - stream_time;
+    }
+
+    if (frame_samples <= 0 || frames_completed <= buffer_depth_frames) {
+        result.health = audio_timeline_health::warmup;
+        return result;
+    }
+    if (!have_stream && !have_buffered) {
+        result.health = audio_timeline_health::unknown;
+        return result;
+    }
+
+    // Absolute limits are wide on purpose. A healthy DeckLink keeps several frames of audio queued, so "lead" sits
+    // well above half a frame and well under a second. The sensitive check is against the learned baseline.
+    const int64_t low = frame_samples / 2;
+    if (result.have_lead && result.lead < low)
+        result.health = audio_timeline_health::lead_low;
+    else if (have_buffered && buffered_audio < static_cast<uint32_t>(low))
+        result.health = audio_timeline_health::buffer_low;
+    else if (result.have_lead && result.lead > lead_high_limit)
+        result.health = audio_timeline_health::lead_high;
+    else
+        result.health = audio_timeline_health::ok;
+    return result;
+}
+
+struct audio_device_snapshot
+{
+    bool     have_stream          = false;
+    int64_t  stream_time          = 0;
+    double   speed                = 0;
+    bool     have_buffered_audio  = false;
+    uint32_t buffered_audio       = 0;
+    bool     have_buffered_video  = false;
+    uint32_t buffered_video       = 0;
+    bool     have_clock           = false;
+    int64_t  hardware_time        = 0;
+    int64_t  time_in_frame        = 0;
+    int64_t  ticks_per_frame      = 0;
+    bool     have_completion      = false;
+    int64_t  completion_ts        = 0;
+    bool     have_hw_delta        = false;
+    int64_t  hw_delta             = 0;
+    bool     hw_step              = false;
+    bool     have_callback_age    = false;
+    int64_t  callback_age_samples = 0;
+};
+
+std::wstring trace_number(bool have, int64_t value) { return have ? std::to_wstring(value) : std::wstring(L"n/a"); }
+
+std::wstring trace_speed(bool have, double speed)
+{
+    if (!have)
+        return L"n/a";
+    std::wstringstream out;
+    out << std::fixed << std::setprecision(3) << speed;
+    return out.str();
+}
+
+std::wstring reference_status_text(bool ok, BMDReferenceStatus status)
+{
+    if (!ok)
+        return L"n/a";
+
+    std::wstring name;
+    if (status == 0) {
+        name = L"unlocked";
+    } else {
+        if (status & bmdReferenceNotSupportedByHardware)
+            name += L"unsupported";
+        if (status & bmdReferenceLocked) {
+            if (!name.empty())
+                name += L"|";
+            name += L"locked";
+        }
+        if (name.empty())
+            name = L"other";
+    }
+    name += L"(" + std::to_wstring(static_cast<uint32_t>(status)) + L")";
+    return name;
+}
+
+const wchar_t* completion_result_name(BMDOutputFrameCompletionResult result)
+{
+    switch (result) {
+        case bmdOutputFrameCompleted:
+            return L"completed";
+        case bmdOutputFrameDisplayedLate:
+            return L"late";
+        case bmdOutputFrameDropped:
+            return L"dropped";
+        case bmdOutputFrameFlushed:
+            return L"flushed";
+        default:
+            return L"other";
+    }
+}
+
+std::wstring audio_timeline_health_name(audio_timeline_health health)
+{
+    switch (health) {
+        case audio_timeline_health::warmup:
+            return L"warmup";
+        case audio_timeline_health::unknown:
+            return L"unknown";
+        case audio_timeline_health::ok:
+            return L"ok";
+        case audio_timeline_health::lead_low:
+            return L"lead-low";
+        case audio_timeline_health::buffer_low:
+            return L"buffer-low";
+        case audio_timeline_health::lead_high:
+            return L"lead-high";
+        default:
+            return L"unknown";
+    }
+}
+
 struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 {
     const int                        channel_index_;
@@ -662,6 +819,20 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
     long long video_scheduled_ = 0;
     long long audio_scheduled_ = 0;
+
+    // Sampled so an audio-trace line can show whether a reference blip moved the hardware clock, emptied the audio
+    // FIFO, or left the scheduled timestamps behind the play head. Repair, when enabled, is decided from those.
+    bool                                  have_last_hardware_time_ = false;
+    BMDTimeValue                          last_hardware_time_      = 0;
+    int                                   audio_trace_follow_      = 0;
+    int                                   frames_completed_        = 0;
+    int                                   unhealthy_streak_        = 0;
+    int                                   repair_holdoff_          = 0;
+    bool                                  audio_schedule_failed_   = false;
+    bool                                  lead_unstable_logged_    = false;
+    std::optional<int64_t>                lead_baseline_;
+    std::vector<int64_t>                  lead_window_;
+    std::chrono::steady_clock::time_point last_audio_trace_{};
 
     boost::circular_buffer<std::vector<int32_t>> audio_container_{static_cast<unsigned long>(buffer_size_ + 1)};
 
@@ -694,6 +865,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         graph_->set_color("flushed-frame", diagnostics::color(0.4f, 0.3f, 0.8f));
         graph_->set_color("buffered-audio", diagnostics::color(0.9f, 0.9f, 0.5f));
         graph_->set_color("buffered-video", diagnostics::color(0.2f, 0.9f, 0.9f));
+        graph_->set_color("audio-repair", diagnostics::color(1.0f, 0.5f, 0.0f));
 
         if (config.duplex != configuration::duplex_t::default_duplex) {
             set_duplex(iface_cast<IDeckLinkAttributes_v10_11>(decklink_),
@@ -790,9 +962,21 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             output_->EndAudioPreroll();
         }
 
+        // Preroll failures are already logged. Don't report them again as the first audio-trace line.
+        audio_schedule_failed_ = false;
+
         wait_for_reference_lock();
 
         start_playback();
+
+        if (config_.reference_audio_repair && !config_.embedded_audio) {
+            CASPAR_LOG(warning) << print() << L" Reference audio repair has no effect without embedded-audio.";
+        } else if (config_.embedded_audio) {
+            CASPAR_LOG(info) << print() << L" Reference audio repair "
+                             << (config_.reference_audio_repair ? L"enabled" : L"disabled") << L". Frame samples "
+                             << nominal_frame_samples() << L", preroll frames " << buffer_size_
+                             << L". Log lines containing \"audio-trace\" describe the output audio timeline.";
+        }
     }
 
     ~decklink_consumer()
@@ -909,6 +1093,31 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     HRESULT STDMETHODCALLTYPE ScheduledPlaybackHasStopped() override
     {
         CASPAR_LOG(info) << print() << L" Scheduled playback has stopped.";
+        if (config_.embedded_audio) {
+            const int  frame_samples = nominal_frame_samples();
+            const auto snap          = capture_audio_trace(nullptr, false, frame_samples);
+            const auto assessment    = assess_audio_timeline(snap.have_stream,
+                                                             snap.stream_time,
+                                                             audio_scheduled_,
+                                                             snap.have_buffered_audio,
+                                                             snap.buffered_audio,
+                                                             frame_samples,
+                                                             buffer_size_,
+                                                             frames_completed_,
+                                                             decklink_format_desc_.audio_sample_rate);
+            log_audio_trace_line(true,
+                                 L"playback-stopped",
+                                 L"stopped",
+                                 L"n/a",
+                                 L"n/a",
+                                 reference_signal_sample{},
+                                 snap,
+                                 assessment,
+                                 audio_scheduled_,
+                                 repair_holdoff_,
+                                 -1,
+                                 -1);
+        }
         return S_OK;
     }
 
@@ -923,11 +1132,13 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                             L"]-ScheduledFrameCompleted");
         }
         try {
-            auto tick_time = tick_timer_.elapsed() * decklink_format_desc_.hz * 0.5;
+            const auto entered     = std::chrono::steady_clock::now();
+            const int  interval_ms = static_cast<int>(tick_timer_.elapsed() * 1000.0);
+            auto       tick_time   = tick_timer_.elapsed() * decklink_format_desc_.hz * 0.5;
             graph_->set_value("tick-time", tick_time);
             tick_timer_.restart();
 
-            reference_signal_detector_.detect_change([this]() { return print(); });
+            const auto reference = reference_signal_detector_.poll([this]() { return print(); });
 
             auto dframe = reinterpret_cast<decklink_frame*>(completed_frame);
             // ++scheduled_frames_completed_;
@@ -945,27 +1156,93 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
              * TODO - track how the secondaries are doing by comparing IDeckLinkOutput::GetScheduledStreamTime
              */
 
+            // With the repair enabled, a late frame queues one frame of silence instead of only moving the audio
+            // timestamp. The timestamp move delays audio only when the device leaves a gap for it. late-audio= in the
+            // trace says which path ran.
+            int silence_samples = 0;
             if (result == bmdOutputFrameDisplayedLate) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "late-frame");
                 video_scheduled_ += decklink_format_desc_.duration;
-                audio_scheduled_ += dframe->nb_samples();
+                if (config_.embedded_audio && config_.reference_audio_repair)
+                    silence_samples = dframe->nb_samples();
+                else
+                    audio_scheduled_ += dframe->nb_samples();
             } else if (result == bmdOutputFrameDropped) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "dropped-frame");
             } else if (result == bmdOutputFrameFlushed) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "flushed-frame");
             }
 
-            {
-                UINT32 buffered;
-                output_->GetBufferedVideoFrameCount(&buffered);
-                graph_->set_value("buffered-video", static_cast<double>(buffered) / config_.buffer_depth());
+            audio_device_snapshot     snap;
+            audio_timeline_assessment assessment;
+            std::wstring              repair_action        = L"none";
+            bool                      repaired             = false;
+            int64_t                   scheduled_at_trace   = audio_scheduled_;
+            int                       holdoff_at_trace     = repair_holdoff_;
+            if (config_.embedded_audio) {
+                ++frames_completed_;
+                if (repair_holdoff_ > 0)
+                    --repair_holdoff_;
+                scheduled_at_trace = audio_scheduled_;
+                holdoff_at_trace   = repair_holdoff_;
 
-                if (config_.embedded_audio) {
-                    output_->GetBufferedAudioSampleFrameCount(&buffered);
+                const int frame_samples = nominal_frame_samples();
+                snap                    = capture_audio_trace(completed_frame, true, frame_samples);
+                if (snap.have_buffered_video) {
+                    graph_->set_value("buffered-video",
+                                      static_cast<double>(snap.buffered_video) / config_.buffer_depth());
+                }
+                if (snap.have_buffered_audio && frame_samples > 0) {
                     graph_->set_value("buffered-audio",
-                                      static_cast<double>(buffered) /
-                                          (decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count *
-                                           config_.buffer_depth()));
+                                      static_cast<double>(snap.buffered_audio) /
+                                          (static_cast<double>(frame_samples) * config_.buffer_depth()));
+                }
+
+                assessment     = assess_audio_timeline(snap.have_stream,
+                                                       snap.stream_time,
+                                                       audio_scheduled_,
+                                                       snap.have_buffered_audio,
+                                                       snap.buffered_audio,
+                                                       frame_samples,
+                                                       buffer_size_,
+                                                       frames_completed_,
+                                                       decklink_format_desc_.audio_sample_rate);
+                observe_lead_baseline(assessment, frame_samples);
+                const bool bad = assessment.health == audio_timeline_health::lead_low ||
+                                 assessment.health == audio_timeline_health::buffer_low ||
+                                 assessment.health == audio_timeline_health::lead_high;
+                if (bad)
+                    ++unhealthy_streak_;
+                else
+                    unhealthy_streak_ = 0;
+
+                // A one-frame dip in the buffered count is normal (the driver moves audio in chunks). Require the
+                // timeline to stay outside the window before flushing it.
+                constexpr int confirm_frames = 3;
+                if (unhealthy_streak_ >= confirm_frames && config_.reference_audio_repair) {
+                    if (repair_holdoff_ > 0) {
+                        repair_action = L"holdoff";
+                    } else if (snap.have_stream && frame_samples > 0) {
+                        repaired      = repair_audio_timebase(snap.stream_time, frame_samples);
+                        repair_action = repaired ? L"repaired" : L"repair-failed";
+                        if (repaired) {
+                            silence_samples = 0;
+                            // Repreroll changes the normal lead, so learn it again.
+                            lead_baseline_.reset();
+                            lead_window_.clear();
+                            lead_unstable_logged_ = false;
+                        }
+                    } else {
+                        repair_action   = L"repair-unmeasured";
+                        repair_holdoff_ = buffer_size_;
+                    }
+                } else if (unhealthy_streak_ >= confirm_frames) {
+                    repair_action = L"would-repair";
+                }
+            } else {
+                UINT32 buffered;
+                if (SUCCEEDED(output_->GetBufferedVideoFrameCount(&buffered))) {
+                    graph_->set_value("buffered-video", static_cast<double>(buffered) / config_.buffer_depth());
                 }
             }
 
@@ -993,6 +1270,15 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             }
             // TODO: is this reliable?
             const int nb_samples = static_cast<int>(audio_data.size()) / decklink_format_desc_.audio_channels;
+            // Video keeps the content sample count. Silence is extra audio, and storing it on the frame would make
+            // the next late frame delay audio by that extra amount again.
+            int scheduled_audio_samples = nb_samples;
+            if (config_.embedded_audio && silence_samples > 0) {
+                audio_data.insert(audio_data.begin(),
+                                  static_cast<size_t>(silence_samples) * decklink_format_desc_.audio_channels,
+                                  0);
+                scheduled_audio_samples += silence_samples;
+            }
 
             // Schedule video
             tbb::parallel_for(-1, static_cast<int>(secondary_port_contexts_.size()), [&](int i) {
@@ -1009,7 +1295,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                     schedule_next_video(image_data, nb_samples, video_display_time);
 
                     if (config_.embedded_audio) {
-                        schedule_next_audio(std::move(audio_data), nb_samples);
+                        schedule_next_audio(std::move(audio_data), scheduled_audio_samples);
                     }
                 } else {
                     // Send frame to secondary ports
@@ -1025,6 +1311,81 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 }
             });
 
+            if (config_.embedded_audio) {
+                const wchar_t* late_audio = L"n/a";
+                if (result == bmdOutputFrameDisplayedLate) {
+                    if (repaired)
+                        late_audio = L"rebased";
+                    else if (config_.reference_audio_repair)
+                        late_audio = L"silence";
+                    else
+                        late_audio = L"timestamp-skip";
+                }
+
+                std::vector<std::wstring> reasons;
+                if (reference.changed)
+                    reasons.emplace_back(L"reference-changed");
+                if (result == bmdOutputFrameDisplayedLate)
+                    reasons.emplace_back(L"late-frame");
+                else if (result == bmdOutputFrameDropped)
+                    reasons.emplace_back(L"dropped-frame");
+                else if (result == bmdOutputFrameFlushed)
+                    reasons.emplace_back(L"flushed-frame");
+                if (audio_schedule_failed_)
+                    reasons.emplace_back(L"schedule-failed");
+                if (snap.hw_step)
+                    reasons.emplace_back(L"hw-step");
+                if (repair_action == L"repaired" || repair_action == L"repair-failed" ||
+                    repair_action == L"repair-unmeasured") {
+                    reasons.push_back(repair_action);
+                } else if (repair_action == L"would-repair" && unhealthy_streak_ == 3) {
+                    reasons.emplace_back(L"would-repair");
+                } else if (repair_action == L"holdoff" && unhealthy_streak_ == 3) {
+                    reasons.emplace_back(L"repair-held");
+                }
+
+                const bool interesting = !reasons.empty();
+                bool       emit        = interesting;
+                if (!interesting && audio_trace_follow_ > 0) {
+                    reasons.emplace_back(L"follow-up");
+                    --audio_trace_follow_;
+                    emit = true;
+                } else if (!interesting &&
+                           std::chrono::steady_clock::now() - last_audio_trace_ >= std::chrono::seconds(5)) {
+                    reasons.emplace_back(L"baseline");
+                    emit = true;
+                } else if (interesting) {
+                    constexpr int follow_frames = 12;
+                    audio_trace_follow_         = follow_frames;
+                }
+
+                if (emit) {
+                    std::wstring reason;
+                    for (const auto& part : reasons) {
+                        if (!reason.empty())
+                            reason += L"+";
+                        reason += part;
+                    }
+                    const auto spent_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                  std::chrono::steady_clock::now() - entered)
+                                                                  .count());
+                    log_audio_trace_line(interesting,
+                                         reason,
+                                         completion_result_name(result),
+                                         late_audio,
+                                         repair_action.c_str(),
+                                         reference,
+                                         snap,
+                                         assessment,
+                                         scheduled_at_trace,
+                                         holdoff_at_trace,
+                                         interval_ms,
+                                         spent_ms);
+                    last_audio_trace_      = std::chrono::steady_clock::now();
+                    audio_schedule_failed_ = false;
+                }
+            }
+
         } catch (...) {
             std::lock_guard<std::mutex> lock(exception_mutex_);
             exception_ = std::current_exception();
@@ -1032,6 +1393,189 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         }
 
         return S_OK;
+    }
+
+    [[nodiscard]] int nominal_frame_samples() const
+    {
+        if (decklink_format_desc_.audio_cadence.empty())
+            return 0;
+        return decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count;
+    }
+
+    // Learns the normal audio lead while the absolute check says the timeline is healthy, then flags a drift of more
+    // than one frame away from that. A healthy card's lead is a constant (the preroll), so this catches a one-frame
+    // slip without flushing a card whose constant lead is simply larger than the absolute window.
+    void observe_lead_baseline(audio_timeline_assessment& assessment, int frame_samples)
+    {
+        if (frame_samples <= 0 || !assessment.have_lead || assessment.health == audio_timeline_health::warmup ||
+            assessment.health == audio_timeline_health::unknown) {
+            return;
+        }
+
+        if (lead_baseline_) {
+            const int64_t delta = assessment.lead - *lead_baseline_;
+            if (assessment.health == audio_timeline_health::buffer_low)
+                return;
+            if (delta > frame_samples)
+                assessment.health = audio_timeline_health::lead_high;
+            else if (delta < -frame_samples)
+                assessment.health = audio_timeline_health::lead_low;
+            else if (assessment.health == audio_timeline_health::lead_high ||
+                     assessment.health == audio_timeline_health::lead_low)
+                assessment.health = audio_timeline_health::ok;
+            return;
+        }
+
+        if (assessment.health != audio_timeline_health::ok)
+            return;
+
+        lead_window_.push_back(assessment.lead);
+        const auto window = static_cast<size_t>(
+            std::max(10, decklink_format_desc_.time_scale / std::max(1, decklink_format_desc_.duration)));
+        if (lead_window_.size() < window)
+            return;
+
+        const auto [lowest, highest] = std::minmax_element(lead_window_.begin(), lead_window_.end());
+        const bool consistent        = *highest - *lowest <= frame_samples / 2;
+        if (consistent) {
+            const auto middle = lead_window_.begin() + static_cast<std::ptrdiff_t>(lead_window_.size() / 2);
+            std::nth_element(lead_window_.begin(), middle, lead_window_.end());
+            lead_baseline_ = *middle;
+            CASPAR_LOG(info) << print() << L" audio-trace event=lead-baseline lead=" << *lead_baseline_ << L" samples ("
+                             << (*lead_baseline_ * 1000.0 / decklink_format_desc_.audio_sample_rate) << L" ms).";
+        } else if (!lead_unstable_logged_) {
+            lead_unstable_logged_ = true;
+            CASPAR_LOG(warning) << print() << L" audio-trace event=lead-baseline-unstable low=" << *lowest
+                                << L" high=" << *highest
+                                << L" samples. Drift uses the wide absolute limits until the lead settles.";
+        }
+        lead_window_.clear();
+    }
+
+    audio_device_snapshot
+    capture_audio_trace(IDeckLinkVideoFrame* frame, bool update_hardware_baseline, int frame_samples)
+    {
+        audio_device_snapshot snap;
+        const auto             scale = static_cast<BMDTimeScale>(decklink_format_desc_.audio_sample_rate);
+
+        BMDTimeValue stream_time = 0;
+        double       speed       = 0;
+        if (SUCCEEDED(output_->GetScheduledStreamTime(scale, &stream_time, &speed))) {
+            snap.have_stream = true;
+            snap.stream_time = stream_time;
+            snap.speed       = speed;
+        }
+
+        uint32_t buffered = 0;
+        if (SUCCEEDED(output_->GetBufferedAudioSampleFrameCount(&buffered))) {
+            snap.have_buffered_audio = true;
+            snap.buffered_audio      = buffered;
+        }
+        if (SUCCEEDED(output_->GetBufferedVideoFrameCount(&buffered))) {
+            snap.have_buffered_video = true;
+            snap.buffered_video      = buffered;
+        }
+
+        BMDTimeValue hardware_time   = 0;
+        BMDTimeValue time_in_frame   = 0;
+        BMDTimeValue ticks_per_frame = 0;
+        if (SUCCEEDED(output_->GetHardwareReferenceClock(scale, &hardware_time, &time_in_frame, &ticks_per_frame))) {
+            snap.have_clock      = true;
+            snap.hardware_time   = hardware_time;
+            snap.time_in_frame   = time_in_frame;
+            snap.ticks_per_frame = ticks_per_frame;
+            if (have_last_hardware_time_) {
+                snap.have_hw_delta = true;
+                snap.hw_delta      = hardware_time - last_hardware_time_;
+                if (frame_samples > 0 && (snap.hw_delta < frame_samples / 4 ||
+                                          snap.hw_delta > static_cast<int64_t>(frame_samples) * 6)) {
+                    snap.hw_step = true;
+                }
+            }
+            if (update_hardware_baseline) {
+                last_hardware_time_      = hardware_time;
+                have_last_hardware_time_ = true;
+            }
+        }
+
+        if (frame != nullptr) {
+            BMDTimeValue completed_at = 0;
+            if (SUCCEEDED(output_->GetFrameCompletionReferenceTimestamp(frame, scale, &completed_at))) {
+                snap.have_completion = true;
+                snap.completion_ts   = completed_at;
+                if (snap.have_clock) {
+                    snap.have_callback_age    = true;
+                    snap.callback_age_samples = hardware_time - completed_at;
+                }
+            }
+        }
+
+        return snap;
+    }
+
+    // Flush embedded audio and queue a fresh preroll just ahead of the current play head. Video timestamps are left
+    // alone: the picture is still running, and the silence is the gap while the FIFO fills again.
+    bool repair_audio_timebase(int64_t stream_time, int frame_samples)
+    {
+        graph_->set_tag(diagnostics::tag_severity::WARNING, "audio-repair");
+        repair_holdoff_ = buffer_size_ * 2 + 2;
+
+        if (FAILED(output_->FlushBufferedAudioSamples())) {
+            CASPAR_LOG(error) << print() << L" audio-trace event=repair-failed stage=flush";
+            return false;
+        }
+
+        const auto margin  = static_cast<int64_t>(frame_samples);
+        const auto preroll = margin * buffer_size_;
+        audio_scheduled_   = stream_time + margin;
+
+        const auto                channels = static_cast<size_t>(decklink_format_desc_.audio_channels);
+        std::vector<std::int32_t> silence(static_cast<size_t>(preroll) * channels, 0);
+        return schedule_next_audio(std::move(silence), static_cast<int>(preroll));
+    }
+
+    void log_audio_trace_line(bool                             warning,
+                              const std::wstring&              reason,
+                              const wchar_t*                   result_name,
+                              const wchar_t*                   late_audio,
+                              const wchar_t*                   action,
+                              const reference_signal_sample&   reference,
+                              const audio_device_snapshot&     snap,
+                              const audio_timeline_assessment& assessment,
+                              int64_t                          audio_scheduled,
+                              int                              holdoff,
+                              int                              interval_ms,
+                              int                              spent_ms) const
+    {
+        const auto prev_ref = reference.initial ? std::wstring(L"none")
+                                                : reference_status_text(reference.ok, reference.previous);
+        std::wstringstream line;
+        line << L" audio-trace"
+             << L" reason=" << reason << L" repair=" << (config_.reference_audio_repair ? L"on" : L"off")
+             << L" action=" << action << L" result=" << result_name << L" late-audio=" << late_audio
+             << L" ref=" << reference_status_text(reference.ok, reference.status) << L" prev-ref=" << prev_ref
+             << L" buffered-audio=" << trace_number(snap.have_buffered_audio, snap.buffered_audio)
+             << L" buffered-video=" << trace_number(snap.have_buffered_video, snap.buffered_video)
+             << L" stream-time=" << trace_number(snap.have_stream, snap.stream_time)
+             << L" speed=" << trace_speed(snap.have_stream, snap.speed) << L" audio-scheduled=" << audio_scheduled
+             << L" lead=" << trace_number(assessment.have_lead, assessment.lead)
+             << L" lead-base=" << trace_number(lead_baseline_.has_value(), lead_baseline_.value_or(0))
+             << L" hw-time=" << trace_number(snap.have_clock, snap.hardware_time)
+             << L" hw-delta=" << trace_number(snap.have_hw_delta, snap.hw_delta)
+             << L" time-in-frame=" << trace_number(snap.have_clock, snap.time_in_frame)
+             << L" ticks-per-frame=" << trace_number(snap.have_clock, snap.ticks_per_frame)
+             << L" completion-ts=" << trace_number(snap.have_completion, snap.completion_ts)
+             << L" callback-age-samples=" << trace_number(snap.have_callback_age, snap.callback_age_samples)
+             << L" interval-ms=" << (interval_ms < 0 ? std::wstring(L"n/a") : std::to_wstring(interval_ms))
+             << L" spent-ms=" << (spent_ms < 0 ? std::wstring(L"n/a") : std::to_wstring(spent_ms))
+             << L" health=" << audio_timeline_health_name(assessment.health) << L" streak=" << unhealthy_streak_
+             << L" holdoff=" << holdoff << L" frame-samples=" << nominal_frame_samples()
+             << L" frames=" << frames_completed_;
+
+        if (warning)
+            CASPAR_LOG(warning) << print() << line.str();
+        else
+            CASPAR_LOG(info) << print() << line.str();
     }
 
     core::const_frame pop()
@@ -1049,21 +1593,29 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         return frame;
     }
 
-    void schedule_next_audio(std::vector<std::int32_t> audio, int nb_samples)
+    // False when the driver did not accept the samples. The timestamp still advances, matching the previous behaviour
+    // of leaving the gap the call failed to fill.
+    bool schedule_next_audio(std::vector<std::int32_t> audio, int nb_samples)
     {
         // TODO (refactor) does ScheduleAudioSamples copy data?
+        // The call blocks until the samples are copied into the scheduling buffer, so the vector only has to stay
+        // alive across the call. The container keeps it alive in case a driver holds the pointer anyway.
 
         audio_container_.push_back(std::move(audio));
 
-        if (FAILED(output_->ScheduleAudioSamples(audio_container_.back().data(),
-                                                 nb_samples,
-                                                 audio_scheduled_,
-                                                 decklink_format_desc_.audio_sample_rate,
-                                                 nullptr))) {
-            CASPAR_LOG(error) << print() << L" Failed to schedule audio.";
+        const bool queued = SUCCEEDED(output_->ScheduleAudioSamples(audio_container_.back().data(),
+                                                                    nb_samples,
+                                                                    audio_scheduled_,
+                                                                    decklink_format_desc_.audio_sample_rate,
+                                                                    nullptr));
+        if (!queued) {
+            audio_schedule_failed_ = true;
+            CASPAR_LOG(error) << print() << L" Failed to schedule audio at " << audio_scheduled_ << L" for "
+                              << nb_samples << L" samples.";
         }
 
         audio_scheduled_ += nb_samples; // TODO - what if there are too many/few samples in this frame?
+        return queued;
     }
 
     void schedule_next_video(std::shared_ptr<void> image_data, int nb_samples, BMDTimeValue display_time)
