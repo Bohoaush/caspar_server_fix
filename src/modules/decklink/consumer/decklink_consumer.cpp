@@ -794,6 +794,7 @@ std::wstring audio_timeline_health_name(audio_timeline_health health)
 struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 {
     const int                        channel_index_;
+    const int                        consumer_index_;
     const configuration              config_;
     spl::shared_ptr<format_strategy> format_strategy_;
 
@@ -830,6 +831,10 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     int                                   repair_holdoff_          = 0;
     bool                                  audio_schedule_failed_   = false;
     bool                                  lead_unstable_logged_    = false;
+    std::atomic<bool>                     repair_enabled_{false};
+    std::atomic<int>                      inject_skip_frames_{0};
+    std::atomic<bool>                     inject_flush_{false};
+    std::atomic<bool>                     inject_trace_{false};
     std::optional<int64_t>                lead_baseline_;
     std::vector<int64_t>                  lead_window_;
     std::chrono::steady_clock::time_point last_audio_trace_{};
@@ -852,13 +857,19 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     std::shared_ptr<decklink_vanc> vanc_;
 
   public:
-    decklink_consumer(const configuration& config, core::video_format_desc channel_format_desc, int channel_index)
+    decklink_consumer(const configuration&       config,
+                      core::video_format_desc       channel_format_desc,
+                      int                           channel_index,
+                      int                           consumer_index)
         : channel_index_(channel_index)
+        , consumer_index_(consumer_index)
         , config_(config)
         , format_strategy_(create_format_strategy(config))
         , channel_format_desc_(std::move(channel_format_desc))
         , decklink_format_desc_(get_decklink_format(config.primary, channel_format_desc_))
     {
+        repair_enabled_.store(config.reference_audio_repair);
+
         graph_->set_color("tick-time", diagnostics::color(0.0f, 0.6f, 0.9f));
         graph_->set_color("late-frame", diagnostics::color(0.6f, 0.3f, 0.3f));
         graph_->set_color("dropped-frame", diagnostics::color(0.3f, 0.6f, 0.3f));
@@ -973,9 +984,10 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             CASPAR_LOG(warning) << print() << L" Reference audio repair has no effect without embedded-audio.";
         } else if (config_.embedded_audio) {
             CASPAR_LOG(info) << print() << L" Reference audio repair "
-                             << (config_.reference_audio_repair ? L"enabled" : L"disabled") << L". Frame samples "
-                             << nominal_frame_samples() << L", preroll frames " << buffer_size_
-                             << L". Log lines containing \"audio-trace\" describe the output audio timeline.";
+                             << (repair_enabled() ? L"enabled" : L"disabled") << L". Frame samples "
+                             << nominal_frame_samples() << L", preroll frames " << buffer_size_ << L".";
+            CASPAR_LOG(info) << print() << L" Audio test commands: APPLY " << channel_index_ << L"-" << consumer_index_
+                             << L" AUDIO_STATUS | AUDIO_SKIP <frames> | AUDIO_FLUSH | AUDIO_REPAIR ON|OFF.";
         }
     }
 
@@ -1159,11 +1171,14 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             // With the repair enabled, a late frame queues one frame of silence instead of only moving the audio
             // timestamp. The timestamp move delays audio only when the device leaves a gap for it. late-audio= in the
             // trace says which path ran.
-            int silence_samples = 0;
+            int  silence_samples = 0;
+            int  injected_skip   = 0;
+            bool injected_flush  = false;
+            bool force_trace     = false;
             if (result == bmdOutputFrameDisplayedLate) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "late-frame");
                 video_scheduled_ += decklink_format_desc_.duration;
-                if (config_.embedded_audio && config_.reference_audio_repair)
+                if (config_.embedded_audio && repair_enabled())
                     silence_samples = dframe->nb_samples();
                 else
                     audio_scheduled_ += dframe->nb_samples();
@@ -1183,11 +1198,18 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 ++frames_completed_;
                 if (repair_holdoff_ > 0)
                     --repair_holdoff_;
-                scheduled_at_trace = audio_scheduled_;
-                holdoff_at_trace   = repair_holdoff_;
 
                 const int frame_samples = nominal_frame_samples();
-                snap                    = capture_audio_trace(completed_frame, true, frame_samples);
+                injected_skip           = inject_skip_frames_.exchange(0);
+                injected_flush          = inject_flush_.exchange(false);
+                force_trace             = inject_trace_.exchange(false);
+                if (injected_skip > 0 && frame_samples > 0)
+                    audio_scheduled_ += static_cast<int64_t>(injected_skip) * frame_samples;
+                if (injected_flush && FAILED(output_->FlushBufferedAudioSamples()))
+                    CASPAR_LOG(error) << print() << L" audio-trace event=inject-flush-failed";
+                scheduled_at_trace = audio_scheduled_;
+                holdoff_at_trace   = repair_holdoff_;
+                snap               = capture_audio_trace(completed_frame, true, frame_samples);
                 if (snap.have_buffered_video) {
                     graph_->set_value("buffered-video",
                                       static_cast<double>(snap.buffered_video) / config_.buffer_depth());
@@ -1219,7 +1241,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 // A one-frame dip in the buffered count is normal (the driver moves audio in chunks). Require the
                 // timeline to stay outside the window before flushing it.
                 constexpr int confirm_frames = 3;
-                if (unhealthy_streak_ >= confirm_frames && config_.reference_audio_repair) {
+                if (unhealthy_streak_ >= confirm_frames && repair_enabled()) {
                     if (repair_holdoff_ > 0) {
                         repair_action = L"holdoff";
                     } else if (snap.have_stream && frame_samples > 0) {
@@ -1316,13 +1338,19 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 if (result == bmdOutputFrameDisplayedLate) {
                     if (repaired)
                         late_audio = L"rebased";
-                    else if (config_.reference_audio_repair)
+                    else if (repair_enabled())
                         late_audio = L"silence";
                     else
                         late_audio = L"timestamp-skip";
                 }
 
                 std::vector<std::wstring> reasons;
+                if (injected_skip > 0)
+                    reasons.emplace_back(L"injected-skip-" + std::to_wstring(injected_skip));
+                if (injected_flush)
+                    reasons.emplace_back(L"injected-flush");
+                if (force_trace)
+                    reasons.emplace_back(L"status");
                 if (reference.changed)
                     reasons.emplace_back(L"reference-changed");
                 if (result == bmdOutputFrameDisplayedLate)
@@ -1401,6 +1429,8 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             return 0;
         return decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count;
     }
+
+    [[nodiscard]] bool repair_enabled() const { return repair_enabled_.load(); }
 
     // Learns the normal audio lead while the absolute check says the timeline is healthy, then flags a drift of more
     // than one frame away from that. A healthy card's lead is a constant (the preroll), so this catches a one-frame
@@ -1551,7 +1581,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                                                 : reference_status_text(reference.ok, reference.previous);
         std::wstringstream line;
         line << L" audio-trace"
-             << L" reason=" << reason << L" repair=" << (config_.reference_audio_repair ? L"on" : L"off")
+             << L" reason=" << reason << L" repair=" << (repair_enabled() ? L"on" : L"off")
              << L" action=" << action << L" result=" << result_name << L" late-audio=" << late_audio
              << L" ref=" << reference_status_text(reference.ok, reference.status) << L" prev-ref=" << prev_ref
              << L" buffered-audio=" << trace_number(snap.have_buffered_audio, snap.buffered_audio)
@@ -1681,6 +1711,12 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
     bool call(const std::vector<std::wstring>& params)
     {
+        if (!params.empty()) {
+            const auto audio_test = handle_audio_test_command(params);
+            if (audio_test)
+                return *audio_test;
+        }
+
         if (!vanc_) {
             CASPAR_LOG(warning) << print() << L" VANC is not enabled, ignoring: "
                                 << (params.empty() ? L"N/A" : params[0]);
@@ -1698,6 +1734,75 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             CASPAR_LOG(warning) << print() << L" Failed to apply: " << (params.empty() ? L"N/A" : params[0]);
         }
         return false;
+    }
+
+    // APPLY <channel>-<index> AUDIO_STATUS | AUDIO_SKIP <frames> | AUDIO_FLUSH | AUDIO_REPAIR ON|OFF
+    // nullopt when params is not one of these. The DeckLink callback applies skip and flush, so this only arms them.
+    std::optional<bool> handle_audio_test_command(const std::vector<std::wstring>& params)
+    {
+        const auto& command = params.at(0);
+        if (boost::iequals(command, L"AUDIO_STATUS")) {
+            if (!config_.embedded_audio) {
+                CASPAR_LOG(warning) << print() << L" AUDIO_STATUS needs embedded-audio.";
+                return false;
+            }
+            inject_trace_.store(true);
+            CASPAR_LOG(info) << print() << L" audio-trace event=inject-armed kind=status";
+            return true;
+        }
+        if (boost::iequals(command, L"AUDIO_SKIP")) {
+            if (!config_.embedded_audio) {
+                CASPAR_LOG(warning) << print() << L" AUDIO_SKIP needs embedded-audio.";
+                return false;
+            }
+            int frames = 4;
+            if (params.size() > 1) {
+                try {
+                    frames = std::stoi(params.at(1));
+                } catch (...) {
+                    CASPAR_LOG(warning) << print() << L" AUDIO_SKIP frames must be a number, got: " << params.at(1);
+                    return false;
+                }
+            }
+            if (frames < 1 || frames > 25) {
+                CASPAR_LOG(warning) << print() << L" AUDIO_SKIP frames must be from 1 to 25.";
+                return false;
+            }
+            inject_skip_frames_.fetch_add(frames);
+            CASPAR_LOG(warning) << print() << L" audio-trace event=inject-armed kind=skip frames=" << frames;
+            return true;
+        }
+        if (boost::iequals(command, L"AUDIO_FLUSH")) {
+            if (!config_.embedded_audio) {
+                CASPAR_LOG(warning) << print() << L" AUDIO_FLUSH needs embedded-audio.";
+                return false;
+            }
+            inject_flush_.store(true);
+            CASPAR_LOG(warning) << print() << L" audio-trace event=inject-armed kind=flush";
+            return true;
+        }
+        if (boost::iequals(command, L"AUDIO_REPAIR")) {
+            if (params.size() < 2) {
+                CASPAR_LOG(info) << print() << L" Reference audio repair "
+                                 << (repair_enabled() ? L"enabled" : L"disabled") << L".";
+                return true;
+            }
+            const auto& value = params.at(1);
+            if (boost::iequals(value, L"ON") || boost::iequals(value, L"TRUE") || boost::iequals(value, L"1") ||
+                boost::iequals(value, L"ENABLE")) {
+                repair_enabled_.store(true);
+            } else if (boost::iequals(value, L"OFF") || boost::iequals(value, L"FALSE") ||
+                       boost::iequals(value, L"0") || boost::iequals(value, L"DISABLE")) {
+                repair_enabled_.store(false);
+            } else {
+                CASPAR_LOG(warning) << print() << L" AUDIO_REPAIR expects ON or OFF, got: " << value;
+                return false;
+            }
+            CASPAR_LOG(info) << print() << L" Reference audio repair "
+                             << (repair_enabled() ? L"enabled" : L"disabled") << L".";
+            return true;
+        }
+        return std::nullopt;
     }
 
     [[nodiscard]] std::wstring print() const
@@ -1746,7 +1851,7 @@ struct decklink_consumer_proxy : public core::frame_consumer
         format_desc_ = format_desc;
         executor_.invoke([=, this] {
             consumer_.reset();
-            consumer_ = std::make_unique<decklink_consumer>(config_, format_desc, channel_info.index);
+            consumer_ = std::make_unique<decklink_consumer>(config_, format_desc, channel_info.index, port_index);
         });
     }
 
