@@ -634,6 +634,86 @@ struct decklink_secondary_port final : public IDeckLinkVideoOutputCallback
     }
 };
 
+enum class audio_timeline_health
+{
+    warmup,
+    unknown,
+    ok,
+    lead_low,
+    buffer_low,
+    lead_high
+};
+
+struct audio_timeline_assessment
+{
+    audio_timeline_health health    = audio_timeline_health::unknown;
+    bool                  have_lead = false;
+    int64_t               lead      = 0;
+};
+
+// lead is audio_scheduled minus the playback stream time, in samples. While healthy it stays near the preroll.
+// lead_low: the next samples are already due, so the driver drops them and the output stays silent.
+// buffer_low: the device FIFO is empty while the timestamps still claim a cushion.
+// lead_high: timestamps have walked away from the play head, which is what a run of reference relocks leaves behind.
+audio_timeline_assessment assess_audio_timeline(bool     have_stream,
+                                                int64_t  stream_time,
+                                                int64_t  audio_scheduled,
+                                                bool     have_buffered,
+                                                uint32_t buffered_audio,
+                                                int      frame_samples,
+                                                int      buffer_depth_frames,
+                                                int      frames_completed,
+                                                int64_t  lead_high_limit)
+{
+    audio_timeline_assessment result;
+    if (have_stream) {
+        result.have_lead = true;
+        result.lead      = audio_scheduled - stream_time;
+    }
+
+    if (frame_samples <= 0 || frames_completed <= buffer_depth_frames) {
+        result.health = audio_timeline_health::warmup;
+        return result;
+    }
+    if (!have_stream && !have_buffered) {
+        result.health = audio_timeline_health::unknown;
+        return result;
+    }
+
+    // Wide on purpose. A healthy card keeps several frames queued, so the lead sits between half a frame and a second.
+    // Drift of about one frame is judged against the lead measured while playback was healthy.
+    const int64_t low = frame_samples / 2;
+    if (result.have_lead && result.lead < low)
+        result.health = audio_timeline_health::lead_low;
+    else if (have_buffered && buffered_audio < static_cast<uint32_t>(low))
+        result.health = audio_timeline_health::buffer_low;
+    else if (result.have_lead && result.lead > lead_high_limit)
+        result.health = audio_timeline_health::lead_high;
+    else
+        result.health = audio_timeline_health::ok;
+    return result;
+}
+
+const wchar_t* audio_timeline_health_name(audio_timeline_health health)
+{
+    switch (health) {
+        case audio_timeline_health::warmup:
+            return L"warmup";
+        case audio_timeline_health::unknown:
+            return L"unknown";
+        case audio_timeline_health::ok:
+            return L"ok";
+        case audio_timeline_health::lead_low:
+            return L"lead-low";
+        case audio_timeline_health::buffer_low:
+            return L"buffer-low";
+        case audio_timeline_health::lead_high:
+            return L"lead-high";
+        default:
+            return L"unknown";
+    }
+}
+
 struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 {
     const int                        channel_index_;
@@ -662,6 +742,15 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
     long long video_scheduled_ = 0;
     long long audio_scheduled_ = 0;
+
+    // Learned while the timeline is healthy. A reference relock can leave the timestamps or the device FIFO off from
+    // this without a late frame. The output then stays silent until the buffer is flushed and re-prerolled.
+    int                    frames_completed_     = 0;
+    int                    unhealthy_streak_     = 0;
+    int                    repair_holdoff_       = 0;
+    bool                   lead_unstable_logged_ = false;
+    std::optional<int64_t> lead_baseline_;
+    std::vector<int64_t>   lead_window_;
 
     boost::circular_buffer<std::vector<int32_t>> audio_container_{static_cast<unsigned long>(buffer_size_ + 1)};
 
@@ -694,6 +783,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         graph_->set_color("flushed-frame", diagnostics::color(0.4f, 0.3f, 0.8f));
         graph_->set_color("buffered-audio", diagnostics::color(0.9f, 0.9f, 0.5f));
         graph_->set_color("buffered-video", diagnostics::color(0.2f, 0.9f, 0.9f));
+        graph_->set_color("audio-repair", diagnostics::color(1.0f, 0.5f, 0.0f));
 
         if (config.duplex != configuration::duplex_t::default_duplex) {
             set_duplex(iface_cast<IDeckLinkAttributes_v10_11>(decklink_),
@@ -961,11 +1051,18 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 graph_->set_value("buffered-video", static_cast<double>(buffered) / config_.buffer_depth());
 
                 if (config_.embedded_audio) {
-                    output_->GetBufferedAudioSampleFrameCount(&buffered);
-                    graph_->set_value("buffered-audio",
-                                      static_cast<double>(buffered) /
-                                          (decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count *
-                                           config_.buffer_depth()));
+                    UINT32 buffered_audio = 0;
+                    if (SUCCEEDED(output_->GetBufferedAudioSampleFrameCount(&buffered_audio))) {
+                        const int frame_samples = nominal_frame_samples();
+                        if (frame_samples > 0) {
+                            graph_->set_value("buffered-audio",
+                                              static_cast<double>(buffered_audio) /
+                                                  (static_cast<double>(frame_samples) * config_.buffer_depth()));
+                        }
+                        recover_embedded_audio(true, buffered_audio);
+                    } else {
+                        recover_embedded_audio(false, 0);
+                    }
                 }
             }
 
@@ -1032,6 +1129,126 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         }
 
         return S_OK;
+    }
+
+    [[nodiscard]] int nominal_frame_samples() const
+    {
+        if (decklink_format_desc_.audio_cadence.empty())
+            return 0;
+        return decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count;
+    }
+
+    // Flags a drift of more than one frame from the lead measured while playback was healthy.
+    void observe_lead_baseline(audio_timeline_assessment& assessment, int frame_samples)
+    {
+        if (frame_samples <= 0 || !assessment.have_lead || assessment.health == audio_timeline_health::warmup ||
+            assessment.health == audio_timeline_health::unknown) {
+            return;
+        }
+
+        if (lead_baseline_) {
+            const int64_t delta = assessment.lead - *lead_baseline_;
+            if (assessment.health == audio_timeline_health::buffer_low)
+                return;
+            if (delta > frame_samples)
+                assessment.health = audio_timeline_health::lead_high;
+            else if (delta < -frame_samples)
+                assessment.health = audio_timeline_health::lead_low;
+            else if (assessment.health == audio_timeline_health::lead_high ||
+                     assessment.health == audio_timeline_health::lead_low)
+                assessment.health = audio_timeline_health::ok;
+            return;
+        }
+
+        if (assessment.health != audio_timeline_health::ok)
+            return;
+
+        lead_window_.push_back(assessment.lead);
+        const auto window = static_cast<size_t>(
+            std::max(10, decklink_format_desc_.time_scale / std::max(1, decklink_format_desc_.duration)));
+        if (lead_window_.size() < window)
+            return;
+
+        const auto [lowest, highest] = std::minmax_element(lead_window_.begin(), lead_window_.end());
+        if (*highest - *lowest <= frame_samples / 2) {
+            const auto middle = lead_window_.begin() + static_cast<std::ptrdiff_t>(lead_window_.size() / 2);
+            std::nth_element(lead_window_.begin(), middle, lead_window_.end());
+            lead_baseline_ = *middle;
+            CASPAR_LOG(info) << print() << L" Embedded audio lead baseline: " << *lead_baseline_ << L" samples ("
+                             << (*lead_baseline_ * 1000.0 / decklink_format_desc_.audio_sample_rate) << L" ms).";
+        } else if (!lead_unstable_logged_) {
+            lead_unstable_logged_ = true;
+            CASPAR_LOG(warning) << print() << L" Embedded audio lead is not stable (" << *lowest << L".." << *highest
+                                << L" samples). Drift uses the wide limits until it settles.";
+        }
+        lead_window_.clear();
+    }
+
+    // Video keeps running. The queued silence is the gap while the audio FIFO fills at the current play head.
+    void flush_embedded_audio(int64_t stream_time, int frame_samples, const audio_timeline_assessment& assessment)
+    {
+        graph_->set_tag(diagnostics::tag_severity::WARNING, "audio-repair");
+        repair_holdoff_ = buffer_size_ * 2 + 2;
+
+        if (FAILED(output_->FlushBufferedAudioSamples())) {
+            CASPAR_LOG(error) << print() << L" Failed to flush the embedded-audio buffer.";
+            return;
+        }
+
+        const auto margin  = static_cast<int64_t>(frame_samples);
+        const auto preroll = margin * buffer_size_;
+        audio_scheduled_   = stream_time + margin;
+
+        const auto                channels = static_cast<size_t>(decklink_format_desc_.audio_channels);
+        std::vector<std::int32_t> silence(static_cast<size_t>(preroll) * channels, 0);
+        schedule_next_audio(std::move(silence), static_cast<int>(preroll));
+
+        const double rate_ms = 1000.0 / decklink_format_desc_.audio_sample_rate;
+        CASPAR_LOG(warning) << print() << L" Embedded audio " << audio_timeline_health_name(assessment.health)
+                            << L" at " << assessment.lead << L" samples (" << (assessment.lead * rate_ms)
+                            << L" ms). Flushed the buffer and queued " << preroll << L" samples of silence.";
+
+        lead_baseline_.reset();
+        lead_window_.clear();
+        lead_unstable_logged_ = false;
+    }
+
+    void recover_embedded_audio(bool have_buffered, uint32_t buffered_audio)
+    {
+        ++frames_completed_;
+        if (repair_holdoff_ > 0)
+            --repair_holdoff_;
+
+        const int    frame_samples = nominal_frame_samples();
+        const auto   scale         = static_cast<BMDTimeScale>(decklink_format_desc_.audio_sample_rate);
+        BMDTimeValue stream_time   = 0;
+        double       speed         = 0;
+        const bool   have_stream   = SUCCEEDED(output_->GetScheduledStreamTime(scale, &stream_time, &speed));
+        (void)speed;
+
+        auto assessment = assess_audio_timeline(have_stream,
+                                                stream_time,
+                                                audio_scheduled_,
+                                                have_buffered,
+                                                buffered_audio,
+                                                frame_samples,
+                                                buffer_size_,
+                                                frames_completed_,
+                                                decklink_format_desc_.audio_sample_rate);
+        observe_lead_baseline(assessment, frame_samples);
+
+        const bool bad = assessment.health == audio_timeline_health::lead_low ||
+                         assessment.health == audio_timeline_health::buffer_low ||
+                         assessment.health == audio_timeline_health::lead_high;
+        if (bad)
+            ++unhealthy_streak_;
+        else
+            unhealthy_streak_ = 0;
+
+        // One empty read is normal: the driver moves audio across in chunks. Flush only once it stays broken.
+        constexpr int confirm_frames = 3;
+        if (unhealthy_streak_ >= confirm_frames && repair_holdoff_ == 0 && have_stream && frame_samples > 0)
+            flush_embedded_audio(stream_time, frame_samples, assessment);
     }
 
     core::const_frame pop()
