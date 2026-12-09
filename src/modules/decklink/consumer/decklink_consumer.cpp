@@ -49,6 +49,7 @@
 #include <atomic>
 #include <common/prec_timer.h>
 #include <condition_variable>
+#include <cstdlib>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -663,6 +664,11 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     long long video_scheduled_ = 0;
     long long audio_scheduled_ = 0;
 
+    // A reference relock can leave the embedded audio silent or out of step without a late frame.
+    int                    audio_bad_frames_   = 0;
+    int64_t                audio_settle_until_ = 0;
+    std::optional<int64_t> audio_lead_baseline_;
+
     boost::circular_buffer<std::vector<int32_t>> audio_container_{static_cast<unsigned long>(buffer_size_ + 1)};
 
     spl::shared_ptr<diagnostics::graph> graph_;
@@ -694,6 +700,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         graph_->set_color("flushed-frame", diagnostics::color(0.4f, 0.3f, 0.8f));
         graph_->set_color("buffered-audio", diagnostics::color(0.9f, 0.9f, 0.5f));
         graph_->set_color("buffered-video", diagnostics::color(0.2f, 0.9f, 0.9f));
+        graph_->set_color("audio-repair", diagnostics::color(1.0f, 0.5f, 0.0f));
 
         if (config.duplex != configuration::duplex_t::default_duplex) {
             set_duplex(iface_cast<IDeckLinkAttributes_v10_11>(decklink_),
@@ -961,11 +968,13 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 graph_->set_value("buffered-video", static_cast<double>(buffered) / config_.buffer_depth());
 
                 if (config_.embedded_audio) {
-                    output_->GetBufferedAudioSampleFrameCount(&buffered);
+                    const bool have_audio = SUCCEEDED(output_->GetBufferedAudioSampleFrameCount(&buffered));
                     graph_->set_value("buffered-audio",
                                       static_cast<double>(buffered) /
                                           (decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count *
                                            config_.buffer_depth()));
+                    if (have_audio)
+                        repair_embedded_audio(buffered);
                 }
             }
 
@@ -1032,6 +1041,73 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         }
 
         return S_OK;
+    }
+
+    // Audio and video share the stream clock, so a video timestamp maps directly onto the sample timeline.
+    [[nodiscard]] int64_t video_time_to_samples(int64_t video_time) const
+    {
+        const int64_t rate  = decklink_format_desc_.audio_sample_rate;
+        const int64_t scale = decklink_format_desc_.time_scale;
+        return (video_time * rate + scale / 2) / scale;
+    }
+
+    // If the audio stays broken for three frames, flush it and resume exactly where the video is.
+    void repair_embedded_audio(UINT32 buffered)
+    {
+        BMDTimeValue now   = 0;
+        double       speed = 0;
+        if (FAILED(output_->GetScheduledStreamTime(decklink_format_desc_.audio_sample_rate, &now, &speed)))
+            return;
+
+        const int64_t frame = video_time_to_samples(decklink_format_desc_.duration);
+        const int64_t video = video_time_to_samples(video_scheduled_);
+        const int64_t lead  = audio_scheduled_ - now;
+
+        // The healthy lead is learned quickly after start-up or a repair, then followed slowly. The settling time is
+        // stream time, because late and dropped frames can complete in a burst.
+        if (!audio_lead_baseline_) {
+            audio_lead_baseline_ = lead;
+            audio_settle_until_  = now + frame * (buffer_size_ * 2 + 2);
+        }
+        const bool settling = now < audio_settle_until_;
+        if (settling)
+            *audio_lead_baseline_ = (*audio_lead_baseline_ + lead) / 2;
+
+        const wchar_t* problem = nullptr;
+        if (std::abs(audio_scheduled_ - video) > frame)
+            problem = L"is off the video timeline";
+        else if (buffered < frame / 2)
+            problem = L"device buffer is empty";
+        else if (!settling && std::abs(lead - *audio_lead_baseline_) > frame)
+            problem = L"lead has drifted";
+        else if (!settling)
+            *audio_lead_baseline_ += (lead - *audio_lead_baseline_) / 16;
+
+        // One bad read is normal: the driver moves audio across in chunks.
+        audio_bad_frames_ = problem ? audio_bad_frames_ + 1 : 0;
+        if (audio_bad_frames_ < 3 || settling)
+            return;
+
+        graph_->set_tag(diagnostics::tag_severity::WARNING, "audio-repair");
+        CASPAR_LOG(warning) << print() << L" Embedded audio " << problem << L" (lead " << lead << L" samples)."
+                            << L" Flushing it and resuming in step with the video.";
+        audio_bad_frames_ = 0;
+        audio_lead_baseline_.reset();
+
+        if (FAILED(output_->FlushBufferedAudioSamples())) {
+            CASPAR_LOG(error) << print() << L" Failed to flush the embedded-audio buffer.";
+            return;
+        }
+
+        // Silence fills the gap up to the video. If the video is due too, the late-frame path moves both timelines.
+        const int64_t start = now + frame;
+        if (video > start) {
+            audio_scheduled_ = start;
+            schedule_next_audio(
+                std::vector<int32_t>(static_cast<size_t>(video - start) * decklink_format_desc_.audio_channels),
+                static_cast<int>(video - start));
+        }
+        audio_scheduled_ = video;
     }
 
     core::const_frame pop()
