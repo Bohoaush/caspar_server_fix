@@ -20,6 +20,7 @@
  */
 
 #include "ffmpeg_consumer.h"
+#include "teletext.h"
 
 #include "../util/av_assert.h"
 #include "../util/av_util.h"
@@ -68,6 +69,7 @@ extern "C" {
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_invoke.h>
 
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -78,6 +80,9 @@ namespace caspar { namespace ffmpeg {
 // TODO multiple output files
 // TODO run video filter, video encoder, audio filter, audio encoder in separate threads.
 // TODO realtime with smaller buffer?
+
+// frame, video pts, audio pts, teletext PES payload (null when there is no teletext stream)
+using frame_data = std::tuple<core::const_frame, std::int64_t, std::int64_t, std::shared_ptr<std::vector<uint8_t>>>;
 
 struct Stream
 {
@@ -293,14 +298,14 @@ struct Stream
         }
     }
 
-    void send(std::tuple<core::const_frame, std::int64_t, std::int64_t>& data,
-              const core::video_format_desc&                             format_desc,
-              std::function<void(std::shared_ptr<AVPacket>)>             cb)
+    void send(frame_data&                                    data,
+              const core::video_format_desc&                 format_desc,
+              std::function<void(std::shared_ptr<AVPacket>)> cb)
     {
         std::shared_ptr<AVFrame>  frame;
         std::shared_ptr<AVPacket> pkt;
 
-        const auto [in_frame, video_pts, audio_pts] = data;
+        const auto& [in_frame, video_pts, audio_pts, teletext_payload] = data;
 
         if (in_frame) {
             if (enc->codec_type == AVMEDIA_TYPE_VIDEO) {
@@ -363,13 +368,20 @@ struct ffmpeg_consumer : public core::frame_consumer
     std::exception_ptr exception_;
     std::mutex         exception_mutex_;
 
-    tbb::concurrent_bounded_queue<std::tuple<core::const_frame, std::int64_t, std::int64_t>> frame_buffer_;
-    std::thread                                                                              frame_thread_;
+    tbb::concurrent_bounded_queue<frame_data> frame_buffer_;
+    std::thread                               frame_thread_;
 
     common::bit_depth depth_;
 
+    std::map<std::string, std::string> options_;
+    std::shared_ptr<teletext_encoder>  teletext_;
+
   public:
-    ffmpeg_consumer(std::string path, std::string args, bool realtime, common::bit_depth depth)
+    ffmpeg_consumer(std::string       path,
+                    std::string       args,
+                    bool              realtime,
+                    common::bit_depth depth,
+                    teletext_config   teletext = {})
         : channel_index_([&] {
             boost::crc_16_type result;
             result.process_bytes(path.data(), path.length());
@@ -382,6 +394,19 @@ struct ffmpeg_consumer : public core::frame_consumer
     {
         state_["file/path"] = u8(path_);
 
+        {
+            static boost::regex opt_exp("-(?<NAME>[^\\s]+)(\\s+(?<VALUE>[^\\s]+))?");
+            for (auto it = boost::sregex_iterator(args_.begin(), args_.end(), opt_exp); it != boost::sregex_iterator();
+                 ++it) {
+                options_[(*it)["NAME"].str().c_str()] = (*it)["VALUE"].matched ? (*it)["VALUE"].str().c_str() : "";
+            }
+        }
+
+        teletext = parse_teletext_options(std::move(teletext), options_);
+        if (teletext.enable) {
+            teletext_ = std::make_shared<teletext_encoder>(std::move(teletext));
+        }
+
         frame_buffer_.set_capacity(realtime_ ? 1 : 64);
 
         diagnostics::register_graph(graph_);
@@ -393,7 +418,7 @@ struct ffmpeg_consumer : public core::frame_consumer
     ~ffmpeg_consumer()
     {
         if (frame_thread_.joinable()) {
-            frame_buffer_.push({core::const_frame{}, -1, -1});
+            frame_buffer_.push({core::const_frame{}, -1, -1, nullptr});
             frame_thread_.join();
         }
     }
@@ -415,16 +440,7 @@ struct ffmpeg_consumer : public core::frame_consumer
 
         frame_thread_ = std::thread([=, this] {
             try {
-                std::map<std::string, std::string> options;
-                {
-                    static boost::regex opt_exp("-(?<NAME>[^\\s]+)(\\s+(?<VALUE>[^\\s]+))?");
-                    for (auto it = boost::sregex_iterator(args_.begin(), args_.end(), opt_exp);
-                         it != boost::sregex_iterator();
-                         ++it) {
-                        options[(*it)["NAME"].str().c_str()] =
-                            (*it)["VALUE"].matched ? (*it)["VALUE"].str().c_str() : "";
-                    }
-                }
+                auto options = std::move(options_);
 
                 boost::filesystem::path full_path = path_;
 
@@ -476,6 +492,38 @@ struct ffmpeg_consumer : public core::frame_consumer
                 std::optional<Stream> audio_stream;
                 if (oc->oformat->audio_codec != AV_CODEC_ID_NONE) {
                     audio_stream.emplace(oc, ":a", oc->oformat->audio_codec, format_desc, realtime_, depth_, options);
+                }
+
+                // Same time base as the video buffer source, so that subtitles stay in sync with the frames.
+                const AVRational teletext_time_base{format_desc.duration,
+                                                    format_desc.time_scale * format_desc.field_count};
+                AVStream*        teletext_st = nullptr;
+                if (teletext_) {
+                    if (avformat_query_codec(oc->oformat, AV_CODEC_ID_DVB_TELETEXT, FF_COMPLIANCE_NORMAL) == 0) {
+                        CASPAR_LOG(warning) << print() << L" Output format " << u16(oc->oformat->name)
+                                            << L" does not support DVB teletext, the subtitle stream may not work.";
+                    }
+
+                    teletext_st = avformat_new_stream(oc, nullptr);
+                    if (!teletext_st) {
+                        FF_RET(AVERROR(ENOMEM), "avformat_new_stream");
+                    }
+                    teletext_st->time_base            = teletext_time_base;
+                    teletext_st->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
+                    teletext_st->codecpar->codec_id   = AV_CODEC_ID_DVB_TELETEXT;
+
+                    const auto extradata = teletext_->descriptor_extradata();
+                    teletext_st->codecpar->extradata =
+                        static_cast<uint8_t*>(av_mallocz(extradata.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+                    if (!teletext_st->codecpar->extradata) {
+                        FF_RET(AVERROR(ENOMEM), "av_mallocz");
+                    }
+                    std::memcpy(teletext_st->codecpar->extradata, extradata.data(), extradata.size());
+                    teletext_st->codecpar->extradata_size = static_cast<int>(extradata.size());
+
+                    if (!teletext_->config().language.empty()) {
+                        av_dict_set(&teletext_st->metadata, "language", teletext_->config().language.c_str(), 0);
+                    }
                 }
 
                 if (!(oc->oformat->flags & AVFMT_NOFILE)) {
@@ -554,7 +602,7 @@ struct ffmpeg_consumer : public core::frame_consumer
                         state_["file/frame"] = frame_number++;
                     }
 
-                    std::tuple<core::const_frame, std::int64_t, std::int64_t> data;
+                    frame_data data;
                     frame_buffer_.pop(data);
                     graph_->set_value("input",
                                       static_cast<double>(frame_buffer_.size() + 0.001) / frame_buffer_.capacity());
@@ -571,6 +619,21 @@ struct ffmpeg_consumer : public core::frame_consumer
                                 audio_stream->send(data, format_desc, packet_cb);
                             }
                         });
+
+                    if (teletext_st && std::get<3>(data)) {
+                        const auto& payload = *std::get<3>(data);
+
+                        auto pkt = alloc_packet();
+                        FF(av_new_packet(pkt.get(), static_cast<int>(payload.size())));
+                        std::memcpy(pkt->data, payload.data(), payload.size());
+                        pkt->pts      = std::get<1>(data);
+                        pkt->dts      = pkt->pts;
+                        pkt->duration = 1;
+                        pkt->flags |= AV_PKT_FLAG_KEY;
+                        pkt->stream_index = teletext_st->index;
+                        av_packet_rescale_ts(pkt.get(), teletext_time_base, teletext_st->time_base);
+                        packet_cb(std::move(pkt));
+                    }
                     graph_->set_value("frame-time", frame_timer.elapsed() * format_desc.fps * 0.5);
 
                     if (!std::get<0>(data)) {
@@ -598,14 +661,43 @@ struct ffmpeg_consumer : public core::frame_consumer
             }
         }
 
-        if (!frame_buffer_.try_push({frame, video_pts, audio_pts})) {
+        std::shared_ptr<std::vector<uint8_t>> teletext_payload;
+        std::optional<std::vector<uint8_t>>   teletext_line;
+        if (teletext_) {
+            // Like the decklink consumer: one line in field 1, and one in field 2 when enabled.
+            const bool field2 = field == core::video_field::b;
+            teletext_line     = teletext_->pop_line(field2);
+            teletext_payload =
+                std::make_shared<std::vector<uint8_t>>(teletext_->encode_pes_payload(teletext_line, field2));
+        }
+
+        if (!frame_buffer_.try_push({frame, video_pts, audio_pts, std::move(teletext_payload)})) {
             graph_->set_tag(diagnostics::tag_severity::WARNING, "dropped-frame");
+            if (teletext_line) {
+                teletext_->restore_line(std::move(*teletext_line));
+            }
         }
 
         video_pts += 1;
         audio_pts += frame.audio_data().size() / format_desc_.audio_channels;
 
         graph_->set_value("input", static_cast<double>(frame_buffer_.size() + 0.001) / frame_buffer_.capacity());
+
+        return make_ready_future(true);
+    }
+
+    std::future<bool> call(const std::vector<std::wstring>& params) override
+    {
+        if (!teletext_) {
+            CASPAR_LOG(warning) << print() << L" Teletext is not enabled, ignoring: "
+                                << (params.empty() ? L"N/A" : params[0]);
+            return make_ready_future(false);
+        }
+
+        if (!teletext_->try_push_data(params)) {
+            CASPAR_LOG(warning) << print() << L" Failed to apply: " << (params.empty() ? L"N/A" : params[0]);
+            return make_ready_future(false);
+        }
 
         return make_ready_future(true);
     }
@@ -651,6 +743,7 @@ create_preconfigured_consumer(const boost::property_tree::wptree&               
     return spl::make_shared<ffmpeg_consumer>(u8(ptree.get<std::wstring>(L"path", L"")),
                                              u8(ptree.get<std::wstring>(L"args", L"")),
                                              ptree.get(L"realtime", false),
-                                             channel_info.depth);
+                                             channel_info.depth,
+                                             parse_teletext_config(ptree));
 }
 }} // namespace caspar::ffmpeg

@@ -10,6 +10,8 @@ set(SOURCES
 	producer/ffmpeg_producer.h
 	consumer/ffmpeg_consumer.cpp
 	consumer/ffmpeg_consumer.h
+	consumer/teletext.cpp
+	consumer/teletext.h
 
 	util/av_util.cpp
 	util/av_util.h
