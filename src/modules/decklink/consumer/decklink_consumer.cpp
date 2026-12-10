@@ -663,6 +663,9 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     long long video_scheduled_ = 0;
     long long audio_scheduled_ = 0;
 
+    // Stream time at which the embedded-audio buffer started to look stuck. See check_embedded_audio().
+    std::optional<BMDTimeValue> audio_stuck_since_;
+
     boost::circular_buffer<std::vector<int32_t>> audio_container_{static_cast<unsigned long>(buffer_size_ + 1)};
 
     spl::shared_ptr<diagnostics::graph> graph_;
@@ -694,6 +697,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         graph_->set_color("flushed-frame", diagnostics::color(0.4f, 0.3f, 0.8f));
         graph_->set_color("buffered-audio", diagnostics::color(0.9f, 0.9f, 0.5f));
         graph_->set_color("buffered-video", diagnostics::color(0.2f, 0.9f, 0.9f));
+        graph_->set_color("audio-repair", diagnostics::color(1.0f, 0.5f, 0.0f));
 
         if (config.duplex != configuration::duplex_t::default_duplex) {
             set_duplex(iface_cast<IDeckLinkAttributes_v10_11>(decklink_),
@@ -960,12 +964,13 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 output_->GetBufferedVideoFrameCount(&buffered);
                 graph_->set_value("buffered-video", static_cast<double>(buffered) / config_.buffer_depth());
 
-                if (config_.embedded_audio) {
-                    output_->GetBufferedAudioSampleFrameCount(&buffered);
+                if (config_.embedded_audio && SUCCEEDED(output_->GetBufferedAudioSampleFrameCount(&buffered))) {
                     graph_->set_value("buffered-audio",
                                       static_cast<double>(buffered) /
                                           (decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count *
                                            config_.buffer_depth()));
+                    if (!abort_request_)
+                        check_embedded_audio(buffered);
                 }
             }
 
@@ -1032,6 +1037,51 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         }
 
         return S_OK;
+    }
+
+    // After a reference relock the card can stop playing the embedded audio while the video carries on. It either
+    // drops what we schedule, so its buffer runs dry, or stops playing it out, so the buffer keeps growing. If that
+    // lasts a second, flush the audio and refill it with silence up to the video.
+    void check_embedded_audio(UINT32 buffered)
+    {
+        BMDTimeValue now   = 0;
+        double       speed = 0;
+        if (FAILED(output_->GetScheduledStreamTime(decklink_format_desc_.audio_sample_rate, &now, &speed))) {
+            audio_stuck_since_.reset();
+            return;
+        }
+
+        const int64_t rate   = decklink_format_desc_.audio_sample_rate;
+        const int64_t frame  = rate * decklink_format_desc_.duration / decklink_format_desc_.time_scale;
+        const int64_t lead   = audio_scheduled_ - now; // What the card should hold. It moves in step with the video.
+        const int64_t queued = buffered;
+
+        // Judge the buffer only when more than a frame should be queued. With less, either the video is late too and
+        // the late-frame path moves both timelines, or the buffer is too shallow to tell stuck from healthy.
+        if (lead <= frame || (queued >= frame / 4 && queued <= lead + frame * 2)) {
+            audio_stuck_since_.reset();
+            return;
+        }
+        if (!audio_stuck_since_)
+            audio_stuck_since_ = now;
+        if (now - *audio_stuck_since_ < rate)
+            return;
+        audio_stuck_since_.reset();
+
+        const wchar_t* outcome = L"Failed to flush it.";
+        if (SUCCEEDED(output_->FlushBufferedAudioSamples())) {
+            // Refill from a frame past the play head up to where the audio, and so the video, had got to.
+            const int64_t end = audio_scheduled_;
+            audio_scheduled_  = now + frame;
+            const auto count  = static_cast<int>(end - audio_scheduled_);
+            schedule_next_audio(std::vector<int32_t>(static_cast<size_t>(count) * decklink_format_desc_.audio_channels),
+                                count);
+            outcome = L"Flushed it and resumed in step with the video.";
+        }
+
+        graph_->set_tag(diagnostics::tag_severity::WARNING, "audio-repair");
+        CASPAR_LOG(warning) << print() << L" Embedded audio was stuck: " << queued << L" samples buffered, " << lead
+                            << L" expected. " << outcome;
     }
 
     core::const_frame pop()
