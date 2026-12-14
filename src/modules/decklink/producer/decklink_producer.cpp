@@ -301,12 +301,9 @@ struct Decoder
     std::shared_ptr<AVFrame> decode(IDeckLinkVideoInputFrame* video, const com_ptr<IDeckLinkDisplayMode>& mode)
     {
         void* video_bytes = nullptr;
-        if (SUCCEEDED(video->GetBytes(&video_bytes)) && video_bytes) {
-            video->AddRef();
-
-            auto frame = std::shared_ptr<AVFrame>(av_frame_alloc(), [video](AVFrame* ptr) {
-                video->Release();
-                av_frame_free(&ptr);
+        if (auto video_lock = lock_video_bytes(video, &video_bytes)) {
+            auto frame = std::shared_ptr<AVFrame>(av_frame_alloc(), [video_lock](AVFrame* ptr) {
+                av_frame_free(&ptr); // The frame refers to the card's bytes: free it before video_lock lets them go.
             });
             if (!frame)
                 FF_RET(AVERROR(ENOMEM), "av_frame_alloc");
