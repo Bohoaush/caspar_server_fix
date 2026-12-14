@@ -28,6 +28,7 @@
 #include <comutil.h>
 
 #include "interop/DeckLinkAPI.h"
+#include "interop/DeckLinkAPIVersion.h"
 
 #include <atlbase.h>
 
@@ -109,6 +110,7 @@ T* get_raw(const CComPtr<T>& ptr)
 #else
 
 #include "linux_interop/DeckLinkAPI.h"
+#include "linux_interop/DeckLinkAPIVersion.h"
 #include "linux_interop/DeckLinkAPIConfiguration.h"
 #include "linux_interop/DeckLinkAPIConfiguration_v10_11.h"
 #include "linux_interop/DeckLinkAPI_v10_11.h"
@@ -259,3 +261,49 @@ T* get_raw(const std::shared_ptr<T>& ptr)
 }} // namespace caspar::decklink
 
 #endif
+
+namespace caspar { namespace decklink {
+
+// Since SDK 14.3 a video frame's bytes are reached through its IDeckLinkVideoBuffer, between StartAccess and
+// EndAccess, instead of IDeckLinkVideoFrame::GetBytes.
+#if BLACKMAGIC_DECKLINK_API_VERSION >= 0x0e030000
+#define CASPAR_DECKLINK_VIDEO_BUFFER 1
+#endif
+
+// Points *bytes at a captured frame's bytes for reading. They stay valid, and the frame alive, until the returned
+// handle is released. Returns nullptr, and *bytes nullptr, if the bytes are not available.
+inline std::shared_ptr<void> lock_video_bytes(IDeckLinkVideoFrame* frame, void** bytes)
+{
+    *bytes = nullptr;
+#ifdef CASPAR_DECKLINK_VIDEO_BUFFER
+    IDeckLinkVideoBuffer* buffer = nullptr;
+    if (FAILED(frame->QueryInterface(IID_IDeckLinkVideoBuffer, reinterpret_cast<void**>(&buffer))) || !buffer)
+        return nullptr;
+    if (FAILED(buffer->StartAccess(bmdBufferAccessRead))) {
+        buffer->Release();
+        return nullptr;
+    }
+    if (FAILED(buffer->GetBytes(bytes)) || !*bytes) {
+        *bytes = nullptr;
+        buffer->EndAccess(bmdBufferAccessRead);
+        buffer->Release();
+        return nullptr;
+    }
+    frame->AddRef();
+    return std::shared_ptr<void>(buffer, [frame](void* ptr) {
+        auto buffer = static_cast<IDeckLinkVideoBuffer*>(ptr);
+        buffer->EndAccess(bmdBufferAccessRead);
+        buffer->Release();
+        frame->Release();
+    });
+#else
+    if (FAILED(frame->GetBytes(bytes)) || !*bytes) {
+        *bytes = nullptr;
+        return nullptr;
+    }
+    frame->AddRef();
+    return std::shared_ptr<void>(frame, [](void* ptr) { static_cast<IDeckLinkVideoFrame*>(ptr)->Release(); });
+#endif
+}
+
+}} // namespace caspar::decklink

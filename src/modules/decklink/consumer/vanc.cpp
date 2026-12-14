@@ -66,6 +66,9 @@ class decklink_vanc_packet : public IDeckLinkAncillaryPacket
     unsigned char STDMETHODCALLTYPE GetSDID(void) override { return pkt_.sdid; }
     unsigned int STDMETHODCALLTYPE  GetLineNumber(void) override { return pkt_.line_number; }
     unsigned char STDMETHODCALLTYPE GetDataStreamIndex(void) override { return 0; }
+#if BLACKMAGIC_DECKLINK_API_VERSION >= 0x0f030000
+    BMDAncillaryDataSpace STDMETHODCALLTYPE GetDataSpace(void) override { return bmdAncillaryDataSpaceVANC; }
+#endif
 };
 
 decklink_vanc::decklink_vanc(const vanc_configuration& config)

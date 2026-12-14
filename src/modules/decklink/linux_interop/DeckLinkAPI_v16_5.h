@@ -1,5 +1,5 @@
 /* -LICENSE-START-
-** Copyright (c) 2011 Blackmagic Design
+** Copyright (c) 2026 Blackmagic Design
 **  
 ** Permission is hereby granted, free of charge, to any person or organization 
 ** obtaining a copy of the software and accompanying documentation (the 
@@ -38,39 +38,20 @@
 ** -LICENSE-END-
 */
 
-#ifndef BMD_DECKLINKAPI_v8_0_H
-#define BMD_DECKLINKAPI_v8_0_H
+#pragma once
 
 #include "DeckLinkAPI.h"
 
-// Interface ID Declarations
+#if defined(__cplusplus)
 
-#define IID_IDeckLink_v8_0                                    /* 62BFF75D-6569-4E55-8D4D-66AA03829ABC */ (REFIID){0x62,0xBF,0xF7,0x5D,0x65,0x69,0x4E,0x55,0x8D,0x4D,0x66,0xAA,0x03,0x82,0x9A,0xBC}
-#define IID_IDeckLinkIterator_v8_0                            /* 74E936FC-CC28-4A67-81A0-1E94E52D4E69 */ (REFIID){0x74,0xE9,0x36,0xFC,0xCC,0x28,0x4A,0x67,0x81,0xA0,0x1E,0x94,0xE5,0x2D,0x4E,0x69}
+//* Enum BMDDeckLinkFrameMetadataID_v16_5 - DeckLink Frame Metadata ID */
 
-#if defined (__cplusplus)
+typedef uint32_t BMDDeckLinkFrameMetadataID_v16_5;
+enum _BMDDeckLinkFrameMetadataID_v16_5 {
 
-/* Interface IDeckLink_v8_0 - represents a DeckLink device */
+    /* Integers */
 
-class BMD_PUBLIC IDeckLink_v8_0 : public IUnknown
-{
-public:
-    virtual HRESULT GetModelName (/* out */ const char **modelName) = 0;
+    bmdDeckLinkFrameMetadataRTPTimestamp_v16_5                         = /* 'rtpt' */ 0x72747074,	// Rolling 32-bit 90kHz counter locked to PTP clock sampled at start of frame on ST2110 devices - valid during/after IDeckLinkInputCallback::VideoInputFrameArrived or IDeckLinkVideoOutputCallback::ScheduledFrameCompleted callback, if the frame has not been rescheduled.
 };
 
-/* Interface IDeckLinkIterator_v8_0 - enumerates installed DeckLink hardware */
-
-class BMD_PUBLIC IDeckLinkIterator_v8_0 : public IUnknown
-{
-public:
-    virtual HRESULT Next (/* out */ IDeckLink_v8_0 **deckLinkInstance) = 0;
-};
-
-extern "C" {
-    IDeckLinkIterator_v8_0*                     BMD_PUBLIC CreateDeckLinkIteratorInstance_v8_0 (void);
-};
-
-#endif	// defined __cplusplus
-
-#endif /* defined(BMD_DECKLINKAPI_v8_0_H) */
-
+#endif      // defined(__cplusplus)
