@@ -665,6 +665,8 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
     // Stream time at which the embedded-audio buffer started to look stuck. See check_embedded_audio().
     std::optional<BMDTimeValue> audio_stuck_since_;
+    // How far the card's audio clock runs ahead of its video clock, in samples. Audio is scheduled that much later.
+    long long audio_ahead_ = 0;
 
     boost::circular_buffer<std::vector<int32_t>> audio_container_{static_cast<unsigned long>(buffer_size_ + 1)};
 
@@ -953,6 +955,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "late-frame");
                 video_scheduled_ += decklink_format_desc_.duration;
                 audio_scheduled_ += dframe->nb_samples();
+                audio_stuck_since_.reset(); // The skipped samples leave a gap in the card's buffer for a while.
             } else if (result == bmdOutputFrameDropped) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "dropped-frame");
             } else if (result == bmdOutputFrameFlushed) {
@@ -1039,9 +1042,11 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         return S_OK;
     }
 
-    // After a reference relock the card can stop playing the embedded audio while the video carries on. It either
-    // drops what we schedule, so its buffer runs dry, or stops playing it out, so the buffer keeps growing. If that
-    // lasts a second, flush the audio and refill it with silence up to the video.
+    // After a reference relock the card's audio clock can run ahead of its video clock: a DeckLink Duo 2 skipped a
+    // frame or two of audio on each relock, and flushing the audio did not undo it. The card then holds less audio than
+    // it should and plays it early, and once it is ahead by the whole lead it drops everything we schedule. A card can
+    // also stop playing the audio, so its buffer keeps growing. If either lasts a second (and longer than the lead, so
+    // that a gap in the buffer has passed), schedule the audio by the card's audio clock again.
     void check_embedded_audio(UINT32 buffered)
     {
         BMDTimeValue now   = 0;
@@ -1058,30 +1063,44 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
         // Judge the buffer only when more than a frame should be queued. With less, either the video is late too and
         // the late-frame path moves both timelines, or the buffer is too shallow to tell stuck from healthy.
-        if (lead <= frame || (queued >= frame / 4 && queued <= lead + frame * 2)) {
+        if (lead <= frame || (queued >= std::max(lead - frame * 3 / 2, frame / 4) && queued <= lead + frame * 2)) {
             audio_stuck_since_.reset();
             return;
         }
         if (!audio_stuck_since_)
             audio_stuck_since_ = now;
-        if (now - *audio_stuck_since_ < rate)
+        if (now - *audio_stuck_since_ < std::max(rate, lead))
             return;
         audio_stuck_since_.reset();
 
-        const wchar_t* outcome = L"Failed to flush it.";
-        if (SUCCEEDED(output_->FlushBufferedAudioSamples())) {
-            // Refill from a frame past the play head up to where the audio, and so the video, had got to.
-            const int64_t end = audio_scheduled_;
-            audio_scheduled_  = now + frame;
-            const auto count  = static_cast<int>(end - audio_scheduled_);
-            schedule_next_audio(std::vector<int32_t>(static_cast<size_t>(count) * decklink_format_desc_.audio_channels),
-                                count);
-            outcome = L"Flushed it and resumed in step with the video.";
+        // Short: the card's audio clock is ahead by what the card is short of, or by at least the lead if it holds
+        // nothing. Over: it stopped playing, or an earlier guess went too far, so take back up to the excess.
+        const int64_t was = audio_ahead_;
+        if (queued < lead)
+            audio_ahead_ += queued > 0 ? lead - queued : lead;
+        else
+            audio_ahead_ -= std::min<int64_t>(audio_ahead_, queued - lead);
+
+        // With some audio still queued, the change alone leaves a gap and then the audio plays in step. Otherwise
+        // flush, which also ends a state where the card drops everything, and refill from a frame past the play head up
+        // to where the audio, and so the video, had got to.
+        const wchar_t* outcome = L"Scheduled the audio to match.";
+        if (queued == 0 || queued > lead) {
+            outcome = L"Failed to flush it.";
+            if (SUCCEEDED(output_->FlushBufferedAudioSamples())) {
+                const int64_t end      = audio_scheduled_;
+                audio_scheduled_       = now + frame;
+                const auto    count    = static_cast<int>(end - audio_scheduled_);
+                const auto    channels = decklink_format_desc_.audio_channels;
+                schedule_next_audio(std::vector<int32_t>(static_cast<size_t>(count) * channels), count);
+                outcome = L"Flushed it and resumed in step with the video.";
+            }
         }
 
         graph_->set_tag(diagnostics::tag_severity::WARNING, "audio-repair");
         CASPAR_LOG(warning) << print() << L" Embedded audio was stuck: " << queued << L" samples buffered, " << lead
-                            << L" expected. " << outcome;
+                            << L" expected. Taking the card's audio clock as " << audio_ahead_
+                            << L" samples ahead of the video (was " << was << L"). " << outcome;
     }
 
     core::const_frame pop()
@@ -1107,7 +1126,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
         if (FAILED(output_->ScheduleAudioSamples(audio_container_.back().data(),
                                                  nb_samples,
-                                                 audio_scheduled_,
+                                                 audio_scheduled_ + audio_ahead_,
                                                  decklink_format_desc_.audio_sample_rate,
                                                  nullptr))) {
             CASPAR_LOG(error) << print() << L" Failed to schedule audio.";
