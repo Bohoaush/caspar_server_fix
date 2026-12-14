@@ -256,6 +256,9 @@ const auto REC_2020 = ChromaticityCoordinates{0.708, 0.292, 0.170, 0.797, 0.131,
 
 class decklink_frame
     : public IDeckLinkVideoFrame
+#ifdef CASPAR_DECKLINK_VIDEO_BUFFER
+    , public IDeckLinkVideoBuffer
+#endif
     , public IDeckLinkVideoFrameMetadataExtensions
 {
     core::video_format_desc                      format_desc_;
@@ -308,6 +311,11 @@ class decklink_frame
         } else if (std::memcmp(&iid, &IID_IDeckLinkVideoFrame, sizeof(REFIID)) == 0) {
             *ppv = static_cast<IDeckLinkVideoFrame*>(this);
             AddRef();
+#ifdef CASPAR_DECKLINK_VIDEO_BUFFER
+        } else if (std::memcmp(&iid, &IID_IDeckLinkVideoBuffer, sizeof(REFIID)) == 0) {
+            *ppv = static_cast<IDeckLinkVideoBuffer*>(this);
+            AddRef();
+#endif
         } else if (hdr_ && std::memcmp(&iid, &IID_IDeckLinkVideoFrameMetadataExtensions, sizeof(REFIID)) == 0) {
             *ppv = static_cast<IDeckLinkVideoFrameMetadataExtensions*>(this);
             AddRef();
@@ -345,11 +353,25 @@ class decklink_frame
     BMDPixelFormat STDMETHODCALLTYPE GetPixelFormat() override { return pix_fmt_; }
     BMDFrameFlags STDMETHODCALLTYPE  GetFlags() override { return flags_; }
 
+    // IDeckLinkVideoFrame before SDK 14.3, IDeckLinkVideoBuffer since
+
     HRESULT STDMETHODCALLTYPE GetBytes(void** buffer) override
     {
         *buffer = data_.get();
         return S_OK;
     }
+
+#ifdef CASPAR_DECKLINK_VIDEO_BUFFER
+    HRESULT STDMETHODCALLTYPE GetSize(uint64_t* size) override
+    {
+        *size = static_cast<uint64_t>(row_bytes_) * format_desc_.height;
+        return S_OK;
+    }
+
+    // The bytes are in memory and do not change while the card holds the frame.
+    HRESULT STDMETHODCALLTYPE StartAccess(BMDBufferAccessFlags flags) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE EndAccess(BMDBufferAccessFlags flags) override { return S_OK; }
+#endif
 
     HRESULT STDMETHODCALLTYPE GetTimecode(BMDTimecodeFormat format, IDeckLinkTimecode** timecode) override
     {
